@@ -2,7 +2,9 @@
 
 给超级小爱添加手机操作和 MCP 插件。默认使用小爱当前模型，**无需额外 API**，也可以接入自己的模型服务。
 
-[下载 APK](https://github.com/astoHu1/MiAIPlus/releases) · [配置界面](docs/settings-ui.md) · [验证记录](docs/validation.md)
+[本分支 APK](https://github.com/Yui1771/MiAIPlus/releases) · [上游版本](https://github.com/astoHu1/MiAIPlus/releases) · [配置界面](docs/settings-ui.md) · [验证记录](docs/validation.md)
+
+电脑端 Agent 控屏请下载 **Debug** 共存包，按[电脑控屏指南](tools/phone-use-mcp/README.md)连接。**Release** 是小爱模块，沿用原包名，由本 fork 独立签名，无法直接覆盖上游签名的安装包。
 
 需要支持 miclaw 的 HyperOS 3+、支持 API 102 的 LSPosed 和超级小爱。模块启动时根据小爱实际提供的接口尝试加载，已适配 **8.2.65.4714、8.2.66.8912、8.3.30.4420 和 8.3.50.9319**。
 
@@ -67,9 +69,13 @@ MiAIPlus 不修改 Eta，只通过 Eta 的 AgentRuntimeService 接口转发任�
 
 「插件 → 控屏配置 → 操作确认」可选择手动确认、智能判断或自动执行。锁屏、密码、验证码和安全窗口等限制仍然生效。后台虚拟屏不是应用分身，兼容性因设备和应用而异；后台失败会停止任务。
 
+## 电脑端 Agent 控屏
+
+开发时可以让电脑上的 Agent 通过 MCP stdio 或 Python 调用手机的 Phone Use。一次调用即可按文字或控件引用操作、等待界面变化并取得新观察。独立 Debug 包可与正式版共存，前台控屏无需 Root。安装、授权与接入示例见[电脑控屏](tools/phone-use-mcp/README.md)。
+
 ## 构建
 
-需要 JDK 17+、Android SDK platform 37.2 和 build-tools 37.0.0。
+需要 JDK 17+、Android SDK platform 37.2 和 build-tools 37.0.0。运行完整单测请与 CI 一样使用 JDK 21。
 
 ```sh
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assemblePreview

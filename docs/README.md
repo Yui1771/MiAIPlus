@@ -14,6 +14,7 @@
 
 ## 开发与发布
 
+- [电脑端 Agent 调用 Phone Use（MCP 与 Python）](../tools/phone-use-mcp/README.md)
 - [架构、模型协议与 OpenCode Go 接入](architecture.md)
 - [实现与验证记录、未覆盖范围](validation.md)
 - [设置页性能与复现方法](settings-performance.md)

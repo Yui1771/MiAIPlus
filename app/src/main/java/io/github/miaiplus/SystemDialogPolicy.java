@@ -15,10 +15,15 @@ final class SystemDialogPolicy {
         return frame != null && requiresApproval(frame.foreground(), frame.tree());
     }
 
-    static boolean requiresApproval(String foreground, String tree) {
+    /** A negative result lets the preflight check the window owner without reading the entire tree. */
+    static boolean mayRequireApproval(String foreground) {
         String owner = owner(foreground);
-        if (AUTHORIZATION_PACKAGES.contains(owner)) return true;
-        if (!owner.equals("com.miui.securitycenter")) return false;
+        return AUTHORIZATION_PACKAGES.contains(owner) || owner.equals("com.miui.securitycenter");
+    }
+
+    static boolean requiresApproval(String foreground, String tree) {
+        if (!mayRequireApproval(foreground)) return false;
+        if (!owner(foreground).equals("com.miui.securitycenter")) return true;
         String group = permissionGroup(tree);
         // Security Center also owns ordinary cleaning/battery pages. Its permission title identifies the
         // authorization UI; package ownership alone must not prohibit browsing the application.

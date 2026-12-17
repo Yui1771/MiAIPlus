@@ -14,7 +14,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 internal fun HomePage(state: SettingsState, nav: Navigation) {
-    StatusHero(state)
+    if (isStandalonePcBuild) Group { PcBridgeEntry() } else StatusHero(state)
     Spacer(Modifier.height(12.dp))
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -56,6 +56,7 @@ private fun promptSummary(state: SettingsState): String {
 
 private fun controlSummary(state: SettingsState): String {
     if (!state.config.enabled) return "已关闭"
+    if (isStandalonePcBuild) return "已开启"
     val planner = if (state.config.planner == "external")
         state.profiles?.active()?.model?.ifBlank { "外部模型未选择" } ?: "外部模型未配置" else "小爱当前模型"
     return "已开启 · $planner"

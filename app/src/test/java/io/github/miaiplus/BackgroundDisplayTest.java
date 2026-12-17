@@ -14,6 +14,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.CancellationException;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -65,6 +66,16 @@ public class BackgroundDisplayTest {
             display.longPress(null, 100, 200);
             display.swipe(null, new double[] { 100, 200 }, new double[] { 100, 600 });
             display.key(null, 4);
+        }
+    }
+
+    @Test public void cancellationBeforeDispatchNeverWritesACommandToTheHelper() throws Exception {
+        ReplyProcess helper = new ReplyProcess(new JSONObject().put("down", "true").put("up", "true"));
+        try (BackgroundDisplay display = display(helper, frameDirectory())) {
+            RunState run = new RunState("cancelled", 1);
+            run.cancel();
+            assertThrows(CancellationException.class, () -> display.tap(run, 100, 200));
+            assertEquals(0, helper.commands);
         }
     }
 
@@ -173,9 +184,13 @@ public class BackgroundDisplayTest {
     }
 
     private static BackgroundDisplay display(JSONObject response, File directory) throws Exception {
+        return display(new ReplyProcess(response), directory);
+    }
+
+    private static BackgroundDisplay display(ReplyProcess helper, File directory) throws Exception {
         Constructor<BackgroundDisplay> constructor = BackgroundDisplay.class.getDeclaredConstructor(Process.class, File.class);
         constructor.setAccessible(true);
-        BackgroundDisplay display = constructor.newInstance(new ReplyProcess(response), directory);
+        BackgroundDisplay display = constructor.newInstance(helper, directory);
         Field session = BackgroundDisplay.class.getDeclaredField("session");
         session.setAccessible(true);
         session.set(display, new DisplaySession(7, "7", 1080, 1920, 320, 0));
@@ -195,9 +210,11 @@ public class BackgroundDisplayTest {
         private final PipedOutputStream replies;
         private final JSONObject response;
         private boolean alive = true;
+        private int commands;
         private final ByteArrayOutputStream stdin = new ByteArrayOutputStream() {
             @Override public void flush() throws IOException {
                 if (size() == 0) return;
+                commands++;
                 String command = toString(StandardCharsets.UTF_8);
                 reset();
                 try {

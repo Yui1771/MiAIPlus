@@ -16,6 +16,8 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -27,6 +29,9 @@ public final class ScreenService extends AccessibilityService {
     private long lastCaptureAt = -1;
     static final long CAPTURE_INTERVAL_MS = 350;
 
+    /** Parallel to visible tree rows. A page's text cannot supply its own parent or switch state. */
+    record NodeInfo(int parent, int window, Boolean checked) { }
+
     /**
      * One observation.
      *
@@ -36,7 +41,12 @@ public final class ScreenService extends AccessibilityService {
      * a different screen and a background action can never fall through to the physical one.
      */
     public record Frame(String image, String tree, int width, int height, String foreground,
-                        int imageWidth, int imageHeight, int displayId, String generation) {
+                        int imageWidth, int imageHeight, int displayId, String generation, List<NodeInfo> nodes) {
+        public Frame { nodes = List.copyOf(nodes); }
+        public Frame(String image, String tree, int width, int height, String foreground,
+                     int imageWidth, int imageHeight, int displayId, String generation) {
+            this(image, tree, width, height, foreground, imageWidth, imageHeight, displayId, generation, List.of());
+        }
         public static Frame physical(String image, String tree, int width, int height, String foreground) {
             return new Frame(image, tree, width, height, foreground, width, height,
                 android.view.Display.DEFAULT_DISPLAY, "");
@@ -89,6 +99,11 @@ public final class ScreenService extends AccessibilityService {
             throw new IllegalStateException("请先解锁手机");
         }
     }
+    /** A window transition can briefly invalidate the root. Only a read-only observation may retry it. */
+    static final class WindowUnavailable extends IllegalStateException {
+        WindowUnavailable(String message) { super(message); }
+    }
+
     /** Prefer the actually focused window: OEM permission dialogs may leave the old active root cached. */
     private AccessibilityNodeInfo currentRoot() {
         for (var window : getWindows()) {
@@ -98,7 +113,7 @@ public final class ScreenService extends AccessibilityService {
                 AccessibilityNodeInfo root = window.getRoot();
                 if (root == null || !root.refresh()) {
                     PhoneUseLog.window("physical_tree", window, root, "root_missing_or_stale");
-                    throw new IllegalStateException("当前窗口无法识别，请手动接管");
+                    throw new WindowUnavailable("当前窗口无法识别，请手动接管");
                 }
                 PhoneUseLog.window("physical_tree", window, root, "selected_focused");
                 return root;
@@ -106,7 +121,7 @@ public final class ScreenService extends AccessibilityService {
         }
         AccessibilityNodeInfo root = getRootInActiveWindow();
         PhoneUseLog.event("physical_tree_fallback", "rootPresent", root != null);
-        if (root != null && !root.refresh()) throw new IllegalStateException("窗口信息已失效，请重新发起任务");
+        if (root != null && !root.refresh()) throw new WindowUnavailable("窗口信息已失效，请重新发起任务");
         return root;
     }
     /**
@@ -131,6 +146,10 @@ public final class ScreenService extends AccessibilityService {
      * which callers report as a vision-only observation rather than substituting the user's own screen.
      */
     static String treeOnDisplay(int displayId, String expectedPackage) {
+        return treeOnDisplay(displayId, expectedPackage, null);
+    }
+
+    static String treeOnDisplay(int displayId, String expectedPackage, List<NodeInfo> nodes) {
         ScreenService service = instance;
         if (service == null) { PhoneUseLog.event("tree_empty", "reason", "service_missing", "displayId", displayId); return ""; }
         try {
@@ -158,7 +177,7 @@ public final class ScreenService extends AccessibilityService {
                     if (window.isFocused()) {
                         StringBuilder builder = new StringBuilder();
                         int[] visited = {0};
-                        dump(root, builder, visited);
+                        dump(root, builder, visited, nodes);
                         PhoneUseLog.event("tree_selected", "via", "focused", "windowId", window.getId(),
                             "nodes", visited[0], "chars", builder.length());
                         return builder.toString();
@@ -168,7 +187,7 @@ public final class ScreenService extends AccessibilityService {
                 if (fallback == null) { PhoneUseLog.event("tree_empty", "reason", "no_matching_root"); return ""; }
                 StringBuilder builder = new StringBuilder();
                 int[] visited = {0};
-                dump(fallback, builder, visited);
+                dump(fallback, builder, visited, nodes);
                 PhoneUseLog.event("tree_selected", "via", "package_fallback", "nodes", visited[0], "chars", builder.length());
                 return builder.toString();
             });
@@ -193,9 +212,10 @@ public final class ScreenService extends AccessibilityService {
      * read back from the node and compared. When the tree cannot be read at all the action fails rather than
      * claiming an unverifiable success.
      */
-    static boolean setTextOnDisplay(int displayId, String expectedPackage, String text) {
+    static boolean setTextOnDisplay(int displayId, String expectedPackage, String text, RunState run) {
         ScreenService service = instance;
         if (service == null) { PhoneUseLog.event("input_failed", "reason", "service_missing"); return false; }
+        service.unlocked(run);
         PhoneUseLog.event("input_begin", "displayId", displayId, "expectedPackage", expectedPackage, "textLength", text == null ? -1 : text.length());
         try {
             EditableTarget edited = service.onMain(() -> {
@@ -227,6 +247,7 @@ public final class ScreenService extends AccessibilityService {
                     EditableTarget identity = new EditableTarget(window.getId(), target);
                     Bundle arguments = new Bundle();
                     arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+                    service.unlocked(run);
                     boolean accepted = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments);
                     PhoneUseLog.event("input_set_text", "windowId", window.getId(), "accepted", accepted);
                     return accepted ? identity : null;
@@ -242,6 +263,7 @@ public final class ScreenService extends AccessibilityService {
             long deadline = android.os.SystemClock.uptimeMillis() + 1200;
             int attempts = 0;
             while (true) {
+                run.check();
                 EditableValue actual = readTextOnDisplay(service, displayId, expectedPackage, edited);
                 boolean matches = textMatches(actual, text);
                 PhoneUseLog.event("input_readback", "attempt", ++attempts, "nodePresent", actual != null && actual.present(),
@@ -252,6 +274,8 @@ public final class ScreenService extends AccessibilityService {
                 }
                 Thread.sleep(80);
             }
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
         } catch (InterruptedException interrupted) {
             PhoneUseLog.failure("input_interrupted", interrupted);
             Thread.currentThread().interrupt();
@@ -375,11 +399,12 @@ public final class ScreenService extends AccessibilityService {
             @Override public void pause(long millis) throws Exception { run.pause(millis); }
             @Override public void check() { unlocked(run); }
         });
+        List<NodeInfo> nodes = new ArrayList<>();
         String[] tree = onMain(() -> {
             AccessibilityNodeInfo root = currentRoot();
             StringBuilder b = new StringBuilder();
             String foreground = root == null ? "" : String.valueOf(root.getPackageName());
-            if (root != null) dump(root, b, new int[]{0});
+            if (root != null) dump(root, b, new int[]{0}, nodes);
             return new String[]{b.toString(), foreground};
         });
         CompletableFuture<Frame> f = new CompletableFuture<>();
@@ -392,7 +417,7 @@ public final class ScreenService extends AccessibilityService {
                     if (hardware == null) throw new IllegalStateException("截图为空");
                     Bitmap bitmap = hardware.copy(Bitmap.Config.ARGB_8888, false);
                     hardware.recycle();
-                    try { f.complete(encodePhysical(bitmap, tree[0], tree[1])); }
+                    try { f.complete(encodePhysical(bitmap, tree[0], tree[1], nodes)); }
                     finally { bitmap.recycle(); }
                 } catch (Throwable e) { f.completeExceptionally(e); }
             }
@@ -424,6 +449,9 @@ public final class ScreenService extends AccessibilityService {
 
     /** Keep encoded image coordinates distinct from the display geometry used to dispatch input. */
     static Frame encodePhysical(Bitmap bitmap, String tree, String foreground) {
+        return encodePhysical(bitmap, tree, foreground, List.of());
+    }
+    private static Frame encodePhysical(Bitmap bitmap, String tree, String foreground, List<NodeInfo> nodes) {
         int width = bitmap.getWidth(), height = bitmap.getHeight();
         double scale = Math.min(1, 1280.0 / Math.max(width, height));
         Bitmap small = Bitmap.createScaledBitmap(bitmap, Math.max(1, (int)(width * scale)),
@@ -433,37 +461,54 @@ public final class ScreenService extends AccessibilityService {
             if (!small.compress(Bitmap.CompressFormat.JPEG, 80, out))
                 throw new IllegalStateException("截图编码失败");
             return new Frame(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP), tree, width, height,
-                foreground, small.getWidth(), small.getHeight(), android.view.Display.DEFAULT_DISPLAY, "");
+                foreground, small.getWidth(), small.getHeight(), android.view.Display.DEFAULT_DISPLAY, "", nodes);
         } finally {
             if (small != bitmap) small.recycle();
         }
     }
     static void dump(AccessibilityNodeInfo root, StringBuilder out, int[] count) {
+        dump(root, out, count, null);
+    }
+    static void dump(AccessibilityNodeInfo root, StringBuilder out, int[] count, List<NodeInfo> nodes) {
         if (root == null) return;
         // A rotating ad can temporarily expand into hundreds of descendants. Depth-first traversal then
         // loses later sibling regions (notably bottom navigation), making unchanged controls appear removed.
         // Breadth-first keeps shallow controls from every region within the same bounded observation.
-        java.util.ArrayDeque<AccessibilityNodeInfo> pending = new java.util.ArrayDeque<>();
+        record Entry(AccessibilityNodeInfo node, int parent) { }
+        java.util.ArrayDeque<Entry> pending = new java.util.ArrayDeque<>();
         java.util.Set<AccessibilityNodeInfo> seen = new java.util.HashSet<>();
-        pending.add(root);
+        pending.add(new Entry(root, -1));
         seen.add(root);
         while (!pending.isEmpty() && count[0] < 250 && out.length() <= 24000) {
-            AccessibilityNodeInfo node = pending.removeFirst();
+            Entry entry = pending.removeFirst();
+            AccessibilityNodeInfo node = entry.node();
             count[0]++;
-            if (node.isVisibleToUser()) appendNode(node, out);
+            int row = -2; // An invisible ancestor breaks the chain to the root (-1).
+            if (node.isVisibleToUser()) {
+                appendNode(node, out);
+                if (nodes != null) {
+                    row = nodes.size();
+                    Boolean checked = node.isCheckable() && !node.isPassword() ? node.isChecked() : null;
+                    nodes.add(new NodeInfo(entry.parent(), node.getWindowId(), checked));
+                }
+            }
             for (int index = 0; index < node.getChildCount() && pending.size() + count[0] < 1000; index++) {
                 AccessibilityNodeInfo child = node.getChild(index);
                 // Some real app transitions return an ancestor as a child. Deduplicate source-node identity,
                 // not text/bounds: two genuinely different overlapping nodes must both remain in the guard.
-                if (child != null && seen.add(child)) pending.addLast(child);
+                if (child != null && seen.add(child)) pending.addLast(new Entry(child, row));
             }
         }
+        // An omitted sibling could cover a label. Keep observed switch states, but refuse delegation.
+        if (nodes != null && !pending.isEmpty())
+            nodes.replaceAll(info -> new NodeInfo(-2, info.window(), info.checked()));
     }
     private static void appendNode(AccessibilityNodeInfo node, StringBuilder out) {
         Rect bounds = new Rect(); node.getBoundsInScreen(bounds);
-        out.append(node.getClassName()).append(' ').append(bounds.toShortString());
+        out.append(treeText(String.valueOf(node.getClassName())).replace(" ", "\\s")).append(' ').append(bounds.toShortString());
         out.append(" window=").append(node.getWindowId());
-        if (node.getViewIdResourceName() != null) out.append(" id=").append(node.getViewIdResourceName());
+        if (node.getViewIdResourceName() != null)
+            out.append(" id=").append(treeText(node.getViewIdResourceName()).replace(" ", "\\s"));
         out.append(" enabled=").append(node.isEnabled());
         if (node.isClickable()) out.append(" clickable");
         if (node.isEditable()) out.append(" editable");
@@ -476,7 +521,9 @@ public final class ScreenService extends AccessibilityService {
         out.append('\n');
     }
     private static String treeText(CharSequence text) {
-        return text.toString().replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n");
+        // A page may contain our field separators literally. Keep each value within its own field.
+        return text.toString().replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+            .replace(" text=", "\\stext=").replace(" description=", "\\sdescription=");
     }
 
     /** No input has been dispatched; the caller can return a new observation in the same session. */
@@ -484,16 +531,35 @@ public final class ScreenService extends AccessibilityService {
         ObservationChanged() { super("动作目标已变化"); }
     }
 
-    private void verifyActionTarget(Action action, Frame planned, AccessibilityNodeInfo root) throws Exception {
+    private AccessibilityNodeInfo checkedRoot(Frame planned, RunState run) throws ObservationChanged {
+        unlocked(run);
+        AccessibilityNodeInfo root = currentRoot();
+        if (root == null || !String.valueOf(root.getPackageName()).equals(planned.foreground())) {
+            PhoneUseLog.event("gesture_withheld", "reason", root == null ? "no_root" : "foreground_changed");
+            throw new ObservationChanged();
+        }
+        return root;
+    }
+
+    private Frame liveFrame(Frame planned, AccessibilityNodeInfo root, boolean readTree) {
         StringBuilder tree = new StringBuilder();
-        if (root != null) dump(root, tree, new int[]{0});
+        List<NodeInfo> nodes = new ArrayList<>();
+        if (readTree) dump(root, tree, new int[]{0}, nodes);
         Rect bounds = getSystemService(WindowManager.class).getMaximumWindowMetrics().getBounds();
-        // This last main-thread check refreshes nodes immediately before dispatch. The full screenshot
-        // comparison already happened on the worker; do not take a blocking screenshot on the main thread.
-        Frame live = new Frame(planned.image(), tree.toString(), bounds.width(), bounds.height(),
-            root == null ? "" : String.valueOf(root.getPackageName()), planned.imageWidth(), planned.imageHeight(),
-            planned.displayId(), planned.generation());
+        // The worker already compared screenshots. Re-read geometry and nodes on the main thread.
+        return new Frame(planned.image(), tree.toString(), bounds.width(), bounds.height(),
+            String.valueOf(root.getPackageName()), planned.imageWidth(), planned.imageHeight(),
+            planned.displayId(), planned.generation(), nodes);
+    }
+
+    /** Each injection, including the second tap, checks both policies against one fresh main-thread snapshot. */
+    private AccessibilityNodeInfo verifiedRoot(Action action, Frame planned, RunState run, boolean approved) throws Exception {
+        AccessibilityNodeInfo root = checkedRoot(planned, run);
+        Frame live = liveFrame(planned, root, PageGuard.needsFreshFrame(action.name)
+            || SystemDialogPolicy.mayRequireApproval(planned.foreground()));
+        SystemDialogPolicy.verify(action, planned, live, approved);
         if (!PageGuard.canExecute(action, planned, live)) throw new ObservationChanged();
+        return root;
     }
     private java.util.List<AppLaunchTarget> launchTargets() {
         java.util.List<AppLaunchTarget> entries = new java.util.ArrayList<>();
@@ -640,12 +706,10 @@ public final class ScreenService extends AccessibilityService {
     }
     private void executePhysical(Action action, Frame frame, RunState run, boolean systemDialogApproved) throws Exception {
         unlocked(run);
-        if (!action.name.equals("launch") && !action.name.equals("wait")) onMain(() -> {
-            unlocked(run);
-            AccessibilityNodeInfo root = currentRoot();
-            if (root == null || !String.valueOf(root.getPackageName()).equals(frame.foreground()))
-                throw new ObservationChanged();
-            verifySystemDialog(action, frame, root, systemDialogApproved);
+        if (SystemDialogPolicy.changesSystemUi(action)) onMain(() -> {
+            AccessibilityNodeInfo root = checkedRoot(frame, run);
+            if (SystemDialogPolicy.mayRequireApproval(frame.foreground()))
+                SystemDialogPolicy.verify(action, frame, liveFrame(frame, root, true), systemDialogApproved);
             return null;
         });
         switch (action.name) {
@@ -663,15 +727,13 @@ public final class ScreenService extends AccessibilityService {
             case "swipe" -> gesture(action.point("start"), action.point("end"), 450, frame, run, action, systemDialogApproved);
             case "type" -> {
                 boolean ok = onMain(() -> {
-                    unlocked(run);
-                    AccessibilityNodeInfo root = currentRoot();
-                    verifySystemDialog(action, frame, root, systemDialogApproved);
-                    verifyActionTarget(action, frame, root);
-                    AccessibilityNodeInfo focused = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                    AccessibilityNodeInfo root = verifiedRoot(action, frame, run, systemDialogApproved);
+                    AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
                     if (focused == null || !focused.isEditable() || focused.isPassword()) {
                         PhoneUseLog.event("input_failed", "displayId", 0, "reason", "ineligible_focus"); return false;
                     }
                     Bundle b = new Bundle(); b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, action.data.getString("text"));
+                    unlocked(run);
                     boolean accepted = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
                     PhoneUseLog.event("input_set_text", "displayId", 0, "accepted", accepted);
                     return accepted;
@@ -679,7 +741,11 @@ public final class ScreenService extends AccessibilityService {
                 if (!ok) throw new IllegalStateException("当前焦点不可编辑或为密码框，请手动接管");
             }
             case "back", "home" -> {
-                boolean ok = onMain(() -> { unlocked(run); return performGlobalAction(action.name.equals("back") ? GLOBAL_ACTION_BACK : GLOBAL_ACTION_HOME); });
+                boolean ok = onMain(() -> {
+                    checkedRoot(frame, run);
+                    unlocked(run);
+                    return performGlobalAction(action.name.equals("back") ? GLOBAL_ACTION_BACK : GLOBAL_ACTION_HOME);
+                });
                 if (!ok) throw new IllegalStateException("系统拒绝返回/主页动作");
             }
             case "launch" -> launch(action.data.getString("app"), run);
@@ -688,38 +754,16 @@ public final class ScreenService extends AccessibilityService {
         }
         run.check();
     }
-    private void verifySystemDialog(Action action, Frame planned, AccessibilityNodeInfo root, boolean approved)
-        throws ObservationChanged {
-        StringBuilder tree = new StringBuilder();
-        if (root != null) dump(root, tree, new int[]{0});
-        Frame current = new Frame(planned.image(), tree.toString(), planned.width(), planned.height(),
-            root == null ? "" : String.valueOf(root.getPackageName()), planned.imageWidth(), planned.imageHeight(),
-            planned.displayId(), planned.generation());
-        SystemDialogPolicy.verify(action, planned, current, approved);
-    }
     private void gesture(double[] from, double[] to, long duration, Frame frame, RunState run, Action action,
         boolean systemDialogApproved) throws Exception {
         CompletableFuture<Boolean> done = new CompletableFuture<>();
         onMain(() -> {
-            unlocked(run);
-            AccessibilityNodeInfo root = currentRoot();
-            if (root == null || !String.valueOf(root.getPackageName()).equals(frame.foreground())) {
-                PhoneUseLog.event("gesture_withheld", "reason", root == null ? "no_root" : "foreground_changed");
-                throw new ObservationChanged();
-            }
-            verifySystemDialog(action, frame, root, systemDialogApproved);
-            // Reject stale coordinates after rotation rather than tapping the wrong UI.
-            Rect current = getSystemService(WindowManager.class).getMaximumWindowMetrics().getBounds();
-            if (current.width() != frame.width() || current.height() != frame.height()) {
-                PhoneUseLog.event("gesture_withheld", "reason", "screen_size_changed", "frameWidth", frame.width(),
-                    "frameHeight", frame.height(), "liveWidth", current.width(), "liveHeight", current.height());
-                throw new ObservationChanged();
-            }
-            if (action != null) verifyActionTarget(action, frame, root);
+            verifiedRoot(action, frame, run, systemDialogApproved);
             Path path = new Path();
             path.moveTo(pixel(from[0], frame.width()), pixel(from[1], frame.height()));
             if (from[0] != to[0] || from[1] != to[1]) path.lineTo(pixel(to[0], frame.width()), pixel(to[1], frame.height()));
             GestureDescription g = new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path, 0, duration)).build();
+            unlocked(run);
             boolean accepted = dispatchGesture(g, new GestureResultCallback() {
                 @Override public void onCompleted(GestureDescription gesture) { done.complete(true); }
                 @Override public void onCancelled(GestureDescription gesture) { done.complete(false); }
@@ -767,6 +811,11 @@ public final class ScreenService extends AccessibilityService {
         // Stop explicitly instead of waiting for a confirmation that cannot be presented.
         if (run.owner == android.os.Process.myUid())
             throw new IllegalStateException("PAUSE：此操作需要灵动岛确认，请从小爱对话发起任务");
+        return confirmOnDevice(message, run);
+    }
+
+    /** The caller has an active, task-bound notification observer. */
+    boolean confirmOnDevice(String message, RunState run) throws Exception {
         unlocked(run);
         boolean accepted = ActionConfirmation.await(message, run);
         if (accepted) unlocked(run);

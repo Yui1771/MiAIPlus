@@ -3,6 +3,8 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose'
 }
 
+def phoneUseStandalone = providers.gradleProperty('phoneUseStandalone').getOrElse('false').toBoolean()
+
 android {
     namespace 'io.github.miaiplus'
     compileSdk 37
@@ -21,6 +23,9 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
     buildTypes {
+        debug {
+            if (phoneUseStandalone) applicationIdSuffix '.pc'
+        }
         release {
             minifyEnabled true
             shrinkResources true
@@ -47,6 +52,12 @@ android {
         sourceSets.androidTest.java.srcDir 'src/uiTest/java'
     }
     testOptions { unitTests.includeAndroidResources = true }
+}
+// A side-by-side development install must not register a second XiaoAI module.
+if (phoneUseStandalone) {
+    androidComponents.onVariants(androidComponents.selector().withBuildType('debug')) { variant ->
+        variant.packaging.resources.excludes.add('META-INF/xposed/**')
+    }
 }
 dependencies {
     implementation 'androidx.activity:activity-compose:1.13.0'

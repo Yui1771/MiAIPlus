@@ -2,6 +2,7 @@ package io.github.miaiplus;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Binder;
@@ -27,6 +28,7 @@ public final class BridgeProvider extends ContentProvider {
     private static String screenStopReason = "";
     // A task spans all native CONTINUE calls, including the idle model-planning gaps.
     private static String screenTaskId;
+    private static NativeSession.Controller screenController;
     private static boolean screenTaskActive;
     // Memory-only reachability facts for the diagnostic export. Updated on every host call, never logged per call.
     private static final java.util.concurrent.atomic.AtomicLong hostCalls = new java.util.concurrent.atomic.AtomicLong();
@@ -87,6 +89,8 @@ public final class BridgeProvider extends ContentProvider {
             "nativePending", NativeSession.hasPendingOperation(),
             "displayOpen", BackgroundDisplay.active() != null);
         b.putString("error", message);
+        if (reason.equals("run_active") || reason.equals("display_probe_running")
+            || reason.equals("session_active_new_goal") || reason.equals("cleanup_pending")) b.putBoolean("busy", true);
         return b;
     }
     private static String resultKind(String text) {
@@ -226,18 +230,22 @@ public final class BridgeProvider extends ContentProvider {
             }
             return b;
         }
-        Config config = new Config(getContext());
         if (method.equals("hook_report")) {
             String report = extras == null ? "" : extras.getString("report", "");
             Config.prefs(getContext()).edit().putString("hook_report", report).putLong("hook_at", System.currentTimeMillis()).apply();
             return b;
         }
-        if (method.equals("stop_screen")) { cancelActive("user_stop"); return b; }
+        if (method.equals("stop_screen")) {
+            synchronized (JOBS) {
+                if (screenController == null || Binder.getCallingUid() == Process.myUid()) cancelActive("user_stop");
+            }
+            return b;
+        }
         if (method.equals("model_exhausted") || method.equals("model_finished")) {
             synchronized (JOBS) {
                 refreshScreenTask();
                 // A late result from another host turn must never cancel a replacement screen task.
-                boolean matches = arg != null && arg.equals(screenTaskId) && screenTaskActive;
+                boolean matches = screenController == null && arg != null && arg.equals(screenTaskId) && screenTaskActive;
                 if (matches) {
                     screenStopReason = PhoneUseResult.stopped(method.equals("model_exhausted")
                         ? "小爱主模型已达到最大执行轮次，无法继续调用控屏工具"
@@ -268,6 +276,7 @@ public final class BridgeProvider extends ContentProvider {
         if (method.equals("screen_state")) {
             synchronized (JOBS) {
                 refreshScreenTask();
+                if (screenController != null && Binder.getCallingUid() != Process.myUid()) return b;
                 boolean matches = arg == null || arg.equals(screenTaskId);
                 b.putBoolean("active", matches && screenTaskActive);
                 b.putBoolean("completed", matches && screenTaskId != null && !screenTaskActive);
@@ -285,6 +294,15 @@ public final class BridgeProvider extends ContentProvider {
             }
             return b;
         }
+        if (method.equals("screen_busy")) {
+            synchronized (JOBS) {
+                refreshScreenTask();
+                b.putBoolean("screenBusy", screenTaskActive || NativeSession.hasPendingOperation()
+                    || (active != null && active.screen));
+            }
+            return b;
+        }
+        Config config = new Config(getContext());
         if (method.equals("flags")) {
             b.putBoolean("enabled", config.enabled);
             b.putBoolean("nativePlanner", config.planner.equals("native"));
@@ -293,14 +311,6 @@ public final class BridgeProvider extends ContentProvider {
         }
         if (method.equals("speech_settings")) {
             b.putString(SpeechReplyPolicy.KEY, config.speechReplyPolicy);
-            return b;
-        }
-        if (method.equals("screen_busy")) {
-            synchronized (JOBS) {
-                refreshScreenTask();
-                b.putBoolean("screenBusy", screenTaskActive || NativeSession.hasPendingOperation()
-                    || (active != null && active.screen));
-            }
             return b;
         }
         if (method.equals("prompt_settings")) {
@@ -334,125 +344,7 @@ public final class BridgeProvider extends ContentProvider {
             }
             return b;
         }
-        if (method.equals("start")) {
-            String query = extras == null ? null : extras.getString("query");
-            String mode = extras == null ? "screen" : extras.getString("mode", "screen");
-            if (!config.enabled) return rejected(b, "module_disabled", mode, query, "MiAIPlus 未启用");
-            final PhoneUseRouting.Request route;
-            try { route = mode.equals("screen") ? PhoneUseRouting.decode(query, config.backgroundDisplay)
-                : new PhoneUseRouting.Request(query, false, ""); }
-            catch (Exception e) {
-                PhoneUseLog.failure("start_route", e);
-                return rejected(b, "route_invalid", mode, query, publicError(e));
-            }
-            if (mode.equals("screen")) {
-                final boolean originalBackground;
-                try {
-                    originalBackground = config.planner.equals("native") && query != null && query.startsWith("MIAIPLUS:")
-                        ? NativeSession.continuationBackground(query, Binder.getCallingUid(), route.sourceTool())
-                        : route.sourceTool().isEmpty() ? route.background() : PhoneUseRouting.background(route.sourceTool());
-                } catch (Exception invalid) {
-                    PhoneUseLog.failure("start_continuation", invalid);
-                    return rejected(b, "continuation_invalid", mode, query, PhoneUseResult.stopped(publicError(invalid)));
-                }
-                try {
-                    String pluginId = originalBackground ? PluginSettings.BACKGROUND_ID : PluginSettings.FOREGROUND_ID;
-                    if (!PluginSettings.load(getContext()).find(pluginId).enabled())
-                        return rejected(b, originalBackground ? "background_plugin_disabled" : "foreground_plugin_disabled",
-                            mode, query, PhoneUseResult.stopped("对应 Phone Use 插件已停用"));
-                } catch (Exception unavailable) {
-                    PhoneUseLog.failure("start_plugin_settings", unavailable);
-                    return rejected(b, "plugin_settings_unavailable", mode, query, PhoneUseResult.stopped("插件配置不可用"));
-                }
-            }
-            query = route.query();
-            final String taskQuery = query;
-            if (!mode.equals("screen") && !mode.equals("chat")) return rejected(b, "unknown_mode", mode, query, "未知模式");
-            if (NativeSession.hasActiveSession() && (!mode.equals("screen") || !config.planner.equals("native")))
-                return rejected(b, "native_session_active", mode, query, "已有小爱逐步控屏会话，请先停止");
-            if (NativeSession.hasActiveSession() && (query == null || !query.startsWith("MIAIPLUS:")))
-                return rejected(b, "session_active_new_goal", mode, query, "已有控屏会话，请先停止或继续当前会话");
-            synchronized (JOBS) {
-                if (backgroundProbeRunning) return rejected(b, "display_probe_running", mode, query, "后台显示检测进行中，请等待检测结束");
-                if (active != null) return rejected(b, "run_active", mode, query, "已有任务执行中，请先停止");
-                if (!NativeSession.hasActiveSession()
-                    && (BackgroundDisplay.active() != null || NativeSession.hasPendingOperation()))
-                    return rejected(b, "cleanup_pending", mode, query, "上一控屏任务仍在清理，请等待结束");
-                // A stale continuation is a rejected call, not a new screen task. Reserving a task here
-                // would reopen the focus island and hide/show the chat on every model retry.
-                if (mode.equals("screen") && config.planner.equals("native")
-                    && query != null && query.startsWith("MIAIPLUS:")) {
-                    try { NativeSession.verifyContinuation(query, Binder.getCallingUid(), route.sourceTool()); }
-                    catch (Exception invalid) {
-                        PhoneUseLog.failure("start_continuation", invalid);
-                        return rejected(b, "continuation_stale", mode, query, PhoneUseResult.stopped(publicError(invalid)));
-                    }
-                }
-                JOBS.entrySet().removeIf(e -> !e.getValue().status.equals("running")
-                    && android.os.SystemClock.elapsedRealtime() > e.getValue().deadline + 300_000);
-                if (JOBS.size() >= 16) JOBS.values().stream().filter(r -> !r.status.equals("running"))
-                    .min(java.util.Comparator.comparingLong(r -> r.deadline)).ifPresent(r -> JOBS.remove(r.id));
-                RunState run = new RunState(UUID.randomUUID().toString(), Binder.getCallingUid());
-                run.screen = mode.equals("screen");
-                run.preparingScreen = run.screen && query != null && !query.startsWith("MIAIPLUS:");
-                if (run.screen) run.progress = run.preparingScreen ? "正在检查无障碍连接" : "正在判断下一步";
-                if (run.screen && !NativeSession.hasActiveSession()) {
-                    screenTaskId = run.id; screenTaskActive = true; screenResult = ""; screenStopReason = "";
-                }
-                if (!run.screen || extras == null || !extras.getBoolean("screen_ui")) run.screenReady.countDown();
-                active = run; JOBS.put(run.id, run);
-                var timeout = WATCHDOG.schedule(() -> run.cancel("step_watchdog"), RunState.STEP_BUDGET_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
-                final boolean continuation = query != null && query.startsWith("MIAIPLUS:");
-                final long accepted = android.os.SystemClock.elapsedRealtime();
-                WORKER.execute(() -> {
-                    // Everything before the engine used to be invisible: a missing interface, a failed
-                    // accessibility recovery and a stop during either all ended as the same sentence.
-                    String phase = "ui_wait";
-                    try (PhoneUseLog.Scope ignored = PhoneUseLog.scope(run.id, 0)) {
-                        try {
-                            if (!run.screenReady.await(6, java.util.concurrent.TimeUnit.SECONDS))
-                                throw new IllegalStateException("小爱交互界面未就绪，已停止");
-                            run.check();
-                            if (run.preparingScreen) {
-                                phase = "accessibility";
-                                AccessibilityGuard.prepare(getContext(), run);
-                                run.preparingScreen = false;
-                                run.check();
-                            }
-                            phase = "engine";
-                            String text = AgentEngine.run(config, mode, taskQuery, run, route.background(), route.sourceTool());
-                            run.result = text.length() > 24000 ? text.substring(0, 24000) + "\n[结果过长已截断]" : text;
-                            phase = "finish";
-                            run.check(); run.status = "done";
-                        }
-                        catch (Exception e) {
-                            // The engine records its own failures; the phases around it had no record at all.
-                            if (!phase.equals("engine")) PhoneUseLog.failure("run_" + phase, e);
-                            // Keep exception details out of IPC to avoid echoing API bodies or typed content.
-                            String reason = run.cancelled.get() ? "任务已停止或超时" : publicError(e);
-                            run.result = run.screen ? PhoneUseResult.stopped(reason) : reason;
-                            run.status = "error";
-                        } finally {
-                            PhoneUseLog.event("run_end", "status", run.status, "phase", phase,
-                                "mode", run.screen ? "screen" : "chat", "continuation", continuation,
-                                "cancelled", run.cancelled.get(), "cancelSource", run.cancelSource(),
-                                "resultKind", resultKind(run.result),
-                                "durationMs", android.os.SystemClock.elapsedRealtime() - accepted);
-                        }
-                    } finally {
-                        timeout.cancel(false);
-                        synchronized (JOBS) {
-                            if (run.screen) screenResult = screenStopReason.isEmpty() ? run.result : screenStopReason;
-                            active = null;
-                            refreshScreenTask();
-                        }
-                    }
-                });
-                b.putString("id", run.id);
-                if (run.screen) b.putString("screen_task", screenTaskId);
-                return b;
-            }
-        }
+        if (method.equals("start")) return start(getContext(), config, extras, null);
         RunState run = JOBS.get(arg);
         if (run == null || (run.owner != Binder.getCallingUid() && Binder.getCallingUid() != Process.myUid())) {
             // The host polls a task this process no longer knows: usually the module process was replaced.
@@ -465,6 +357,195 @@ public final class BridgeProvider extends ContentProvider {
         else if (!method.equals("poll")) throw new IllegalArgumentException("Unknown bridge method");
         b.putString("status", run.status); b.putString("result", run.result); b.putString("progress", run.progress);
         return b;
+    }
+
+    static final class Busy extends IllegalStateException {
+        Busy(String message) { super(message); }
+    }
+
+    /** Only an in-process caller can supply a controller. Binder clients always use the standard planner. */
+    static void runLocal(Context context, String query, NativeSession.Controller controller) throws InterruptedException {
+        if (Binder.getCallingUid() != Process.myUid() || controller == null) throw new SecurityException();
+        Bundle extras = new Bundle();
+        extras.putString("query", query);
+        extras.putBoolean("screen_ui", true);
+        Bundle started = start(context, new Config(Config.prefs(context)), extras, controller);
+        if (started.getBoolean("busy")) throw new Busy(started.getString("error"));
+        if (started.containsKey("error")) throw new IllegalStateException(started.getString("error"));
+        String task = started.getString("screen_task");
+        // Local callers wait directly for the run and never poll the host's result cache.
+        RunState run = JOBS.remove(started.getString("id"));
+        try {
+            controller.attach(task);
+            synchronized (JOBS) {
+                run.screenReady.countDown();
+                // A fast next call must not race the previous worker releasing its reservation.
+                while (active == run) {
+                    long remaining = run.deadline - android.os.SystemClock.elapsedRealtime();
+                    if (remaining <= 0) throw new IllegalStateException("控屏单步超时");
+                    JOBS.wait(remaining);
+                }
+                if (!"done".equals(run.status) || run.cancelled.get()) throw new IllegalStateException(run.result);
+            }
+        } catch (InterruptedException | RuntimeException failure) {
+            cancelLocal(controller, task);
+            throw failure;
+        }
+    }
+
+    // Unlike screen_busy, a new task also has to wait for a chat run or display probe.
+    static boolean localBusy() {
+        synchronized (JOBS) {
+            return backgroundProbeRunning || active != null || BackgroundDisplay.active() != null
+                || NativeSession.hasPendingOperation();
+        }
+    }
+
+    static boolean cancelLocal(NativeSession.Controller controller, String task) {
+        synchronized (JOBS) {
+            if (!ownsLocalTask(controller, task)) return false;
+            cancelActive("controller_stop");
+            refreshScreenTask();
+            return true;
+        }
+    }
+
+    static boolean ownsLocalTask(NativeSession.Controller controller, String task) {
+        synchronized (JOBS) {
+            refreshScreenTask();
+            return controller != null && screenController == controller && screenTaskActive && screenTaskId.equals(task);
+        }
+    }
+
+    static void onLocalSessionClosed() {
+        synchronized (JOBS) { refreshScreenTask(); }
+    }
+
+    private static Bundle start(Context context, Config config, Bundle extras, NativeSession.Controller controller) {
+        Bundle b = new Bundle();
+        String query = extras == null ? null : extras.getString("query");
+        String mode = extras == null ? "screen" : extras.getString("mode", "screen");
+        boolean nativePlanner = controller != null || config.planner.equals("native");
+        if (!config.enabled) return rejected(b, "module_disabled", mode, query, "MiAIPlus 未启用");
+        if (controller != null && EtaAgent.controlsScreen(config))
+            return rejected(b, "eta_active", mode, query, "控屏已由 Eta 接管");
+        final PhoneUseRouting.Request route;
+        try { route = mode.equals("screen") ? PhoneUseRouting.decode(query, config.backgroundDisplay)
+            : new PhoneUseRouting.Request(query, false, ""); }
+        catch (Exception e) {
+            PhoneUseLog.failure("start_route", e);
+            return rejected(b, "route_invalid", mode, query, publicError(e));
+        }
+        if (mode.equals("screen")) {
+            final boolean originalBackground;
+            try {
+                originalBackground = nativePlanner && query != null && query.startsWith("MIAIPLUS:")
+                    ? NativeSession.continuationBackground(query, Binder.getCallingUid(), route.sourceTool())
+                    : route.sourceTool().isEmpty() ? route.background() : PhoneUseRouting.background(route.sourceTool());
+            } catch (Exception invalid) {
+                PhoneUseLog.failure("start_continuation", invalid);
+                return rejected(b, "continuation_invalid", mode, query, PhoneUseResult.stopped(publicError(invalid)));
+            }
+            try {
+                String pluginId = originalBackground ? PluginSettings.BACKGROUND_ID : PluginSettings.FOREGROUND_ID;
+                if (!PluginSettings.load(context).find(pluginId).enabled())
+                    return rejected(b, originalBackground ? "background_plugin_disabled" : "foreground_plugin_disabled",
+                        mode, query, PhoneUseResult.stopped("对应 Phone Use 插件已停用"));
+            } catch (Exception unavailable) {
+                PhoneUseLog.failure("start_plugin_settings", unavailable);
+                return rejected(b, "plugin_settings_unavailable", mode, query, PhoneUseResult.stopped("插件配置不可用"));
+            }
+        }
+        query = route.query();
+        final String taskQuery = query;
+        if (!mode.equals("screen") && !mode.equals("chat")) return rejected(b, "unknown_mode", mode, query, "未知模式");
+        boolean continuation = mode.equals("screen") && nativePlanner && query != null && query.startsWith("MIAIPLUS:");
+        synchronized (JOBS) {
+            if (backgroundProbeRunning) return rejected(b, "display_probe_running", mode, query, "后台显示检测进行中，请等待检测结束");
+            if (active != null) return rejected(b, "run_active", mode, query, "已有任务执行中，请先停止");
+            if (!continuation && NativeSession.hasActiveSession())
+                return rejected(b, "session_active_new_goal", mode, query, "已有控屏会话，请先停止或继续当前会话");
+            if (!NativeSession.hasActiveSession()
+                && (BackgroundDisplay.active() != null || NativeSession.hasPendingOperation()))
+                return rejected(b, "cleanup_pending", mode, query, "上一控屏任务仍在清理，请等待结束");
+            // A stale continuation is a rejected call, not a new screen task. Reserving a task here
+            // would reopen the focus island and hide/show the chat on every model retry.
+            if (continuation) {
+                if (controller != screenController)
+                    return rejected(b, "controller_mismatch", mode, query, "控屏会话归属不匹配");
+                try { NativeSession.verifyContinuation(query, Binder.getCallingUid(), route.sourceTool()); }
+                catch (Exception invalid) {
+                    PhoneUseLog.failure("start_continuation", invalid);
+                    return rejected(b, "continuation_stale", mode, query, PhoneUseResult.stopped(publicError(invalid)));
+                }
+            }
+            JOBS.entrySet().removeIf(e -> !e.getValue().status.equals("running")
+                && android.os.SystemClock.elapsedRealtime() > e.getValue().deadline + 300_000);
+            if (controller == null && JOBS.size() >= 16) JOBS.values().stream().filter(r -> !r.status.equals("running"))
+                .min(java.util.Comparator.comparingLong(r -> r.deadline)).ifPresent(r -> JOBS.remove(r.id));
+            RunState run = new RunState(UUID.randomUUID().toString(), Binder.getCallingUid());
+            run.screen = mode.equals("screen");
+            run.preparingScreen = run.screen && query != null && !continuation;
+            if (run.screen) run.progress = run.preparingScreen ? "正在检查无障碍连接" : "正在判断下一步";
+            if (run.screen && !continuation) {
+                screenController = controller;
+                screenTaskId = run.id; screenTaskActive = true; screenResult = ""; screenStopReason = "";
+            }
+            if (!run.screen || extras == null || !extras.getBoolean("screen_ui")) run.screenReady.countDown();
+            active = run; JOBS.put(run.id, run);
+            var timeout = WATCHDOG.schedule(() -> run.cancel("step_watchdog"), RunState.STEP_BUDGET_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            final long accepted = android.os.SystemClock.elapsedRealtime();
+            WORKER.execute(() -> {
+                // Everything before the engine used to be invisible: a missing interface, a failed
+                // accessibility recovery and a stop during either all ended as the same sentence.
+                String phase = "ui_wait";
+                try (PhoneUseLog.Scope ignored = PhoneUseLog.scope(run.id, 0)) {
+                    try {
+                        if (!run.screenReady.await(6, java.util.concurrent.TimeUnit.SECONDS))
+                            throw new IllegalStateException("小爱交互界面未就绪，已停止");
+                        run.check();
+                        if (run.preparingScreen) {
+                            phase = "accessibility";
+                            AccessibilityGuard.prepare(context, run);
+                            run.preparingScreen = false;
+                            run.check();
+                        }
+                        phase = "engine";
+                        String text = controller == null
+                            ? AgentEngine.run(config, mode, taskQuery, run, route.background(), route.sourceTool())
+                            : NativeSession.handle(config, taskQuery, run, route.background(), route.sourceTool(), controller);
+                        run.result = text.length() > 24000 ? text.substring(0, 24000) + "\n[结果过长已截断]" : text;
+                        phase = "finish";
+                        run.check(); run.status = "done";
+                    }
+                    catch (Exception e) {
+                        // The engine records its own failures; the phases around it had no record at all.
+                        if (!phase.equals("engine")) PhoneUseLog.failure("run_" + phase, e);
+                        // Keep exception details out of IPC to avoid echoing API bodies or typed content.
+                        String reason = run.cancelled.get() ? "任务已停止或超时" : publicError(e);
+                        run.result = run.screen ? PhoneUseResult.stopped(reason) : reason;
+                        run.status = "error";
+                    } finally {
+                        PhoneUseLog.event("run_end", "status", run.status, "phase", phase,
+                            "mode", run.screen ? "screen" : "chat", "continuation", continuation,
+                            "cancelled", run.cancelled.get(), "cancelSource", run.cancelSource(),
+                            "resultKind", resultKind(run.result),
+                            "durationMs", android.os.SystemClock.elapsedRealtime() - accepted);
+                    }
+                } finally {
+                    timeout.cancel(false);
+                    synchronized (JOBS) {
+                        if (run.screen && controller == null) screenResult = screenStopReason.isEmpty() ? run.result : screenStopReason;
+                        active = null;
+                        refreshScreenTask();
+                        JOBS.notifyAll();
+                    }
+                }
+            });
+            b.putString("id", run.id);
+            if (run.screen) b.putString("screen_task", screenTaskId);
+            return b;
+        }
     }
     /**
      * Reports whether the root-backed background display is available, and optionally runs the full probe.
@@ -558,6 +639,7 @@ public final class BridgeProvider extends ContentProvider {
         // wait for both execution to unwind and the native session to close.
         if (screenTaskActive && (active == null || !active.screen) && !NativeSession.hasPendingOperation()) {
             screenTaskActive = false;
+            screenController = null;
             if (screenResult.startsWith("CONTINUE")) screenResult = "任务已停止或超时";
         }
     }

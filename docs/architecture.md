@@ -20,6 +20,9 @@ flowchart TD
   I --> D
   P --> A[可选独立外部 phone use / AutoGLM 循环]
   A <--> E
+  PC[电脑 Agent / Python 脚本] <-->|ADB 转发| B[Debug 电脑控屏服务]
+  B <--> S[NativeSession 单步执行与观察]
+  S <--> E
 ```
 
 ## 小爱宿主适配
@@ -71,6 +74,12 @@ Provider 在创建任务或收起界面前校验续调的会话、UID、期限�
 `DiagnosticLogStore` 在模块私有目录异步轮转保存最多 2 MiB 元数据，宿主通过 UID 校验 IPC 追加。记录包含版本 `ver`、重载实例 `writer` 和递增 `seq`；失败只记录异常类型链、模块调用点、受限绑定及固定消息引用。诊断队列有界，失败不影响主功能，重载释放待传送工作和引用。
 
 `DiagnosticLogState`／`DiagnosticLogPage` 提供筛选、ZIP 保存与分享。导出包含 `schema=2` 环境快照及结构化安装、重载报告，FileProvider 只暴露分享缓存。`scripts/diagnose_log.py` 可离线分析 ZIP／JSONL。字段、脱敏规则和排障方法见 [详细日志](phone-use-logging.md)。
+
+## 电脑端 Phone Use
+
+电脑负责规划。MCP stdio 和 Python 共用一个设备客户端，按设备序列号建立 ADB 转发，连接成功即移除临时端口。Debug 的 `PcBridgeService` 在手机侧授权期间持有本地套接字。服务检查 ADB 对端 UID，双方用 Debug 应用私有的临时密钥、两端随机数和系统 API 级别完成 HMAC-SHA256 双向认证。授权限本次开机和原到期时间，覆盖安装只能恢复授权，旧连接与任务失效。
+
+`PcSession` 通过进程内入口使用 `BridgeProvider` 的任务调度和 `NativeSession` 的动作校验。每个会话绑定连接、工具与执行屏幕，电脑只接收结构化观察和可选 JPEG。`wait_for` 在手机上轮询观察，每帧重新分配目标引用。敏感操作使用手机通知逐次确认，断线、撤销或任务超时取消在途工作。后台应用冲突直接停止。协议参数和调试包安装步骤见[电脑控屏](../tools/phone-use-mcp/README.md)。
 
 ## 原聊天入口的外部模型推理档位
 

@@ -25,3 +25,6 @@ MiAIPlus downloads and privately caches model capability metadata from models.de
 (models.dev contributors), MIT License. No catalog snapshot or upstream executable
 code is bundled in the APK. Upstream references and the license are in
 third_party/models-dev/.
+
+The optional desktop Phone Use MCP server uses the separately installed MCP
+Python SDK, jsonschema and AnyIO (MIT). See tools/phone-use-mcp/README.md.

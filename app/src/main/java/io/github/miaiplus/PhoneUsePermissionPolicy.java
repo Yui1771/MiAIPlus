@@ -37,7 +37,18 @@ final class PhoneUsePermissionPolicy {
     static String confirmationMessage(Action action, ScreenService.Frame frame) {
         String supplied = action.data.optString("message");
         if (!supplied.isBlank()) return supplied;
-        String intent = TaskProgress.intent(action);
+        return describeTarget(TaskProgress.intent(action), action, frame);
+    }
+
+    /** Show the action computed on the phone even if the desktop supplies a different explanation. */
+    static String deviceConfirmation(Action action, ScreenService.Frame frame) {
+        String owner = action.name.equals("launch") ? action.data.optString("app") : ModelObservation.foregroundPackage(frame);
+        String actual = describeTarget(TaskProgress.defaultIntent(action.name), action, frame);
+        String message = action.data.optString("message").strip();
+        return actual + " · " + owner + (message.isEmpty() ? "" : "\n电脑说明：" + message);
+    }
+
+    private static String describeTarget(String intent, Action action, ScreenService.Frame frame) {
         // Input text and the editable field's existing content may contain private data. Only button labels
         // are useful to identify a missing-description confirmation; never derive a message from type.text.
         if (action.name.equals("type")) return intent;

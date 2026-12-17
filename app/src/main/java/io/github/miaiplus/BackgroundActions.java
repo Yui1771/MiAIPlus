@@ -20,6 +20,7 @@ final class BackgroundActions {
     /** First launch is the task's initial app; waits/blank initial observations do not consume it. */
     static final class LaunchPolicy {
         private boolean appUsed;
+        boolean allowHandoff = true;
         boolean initial() { return !appUsed; }
         void used(Action action) {
             if (!action.name.equals("wait")) appUsed = true;
@@ -39,6 +40,7 @@ final class BackgroundActions {
         String targetPackage = target.packageName();
         org.json.JSONObject state = display.taskState(run, targetPackage);
         if (!targetPackage.equals(state.optString("mainPackage"))) return null;
+        if (!policy.allowHandoff) throw new IllegalStateException("目标应用正在主屏使用，独立后台控屏已停止");
         if (!policy.initial()) ForegroundConsent.await(run, targetPackage, target.label());
         run.check();
         // A grant is for this app only. A changed main-screen app requires a new task/user decision.
@@ -98,7 +100,7 @@ final class BackgroundActions {
             case "type" -> {
                 // Chinese cannot travel through `input text`, and borrowing the user's focus would type into their app.
                 if (!ScreenService.setTextOnDisplay(session.displayId, currentForeground(display, run),
-                    action.data.getString("text")))
+                    action.data.getString("text"), run))
                     throw new IllegalStateException("后台页面没有可编辑输入框，或该输入框为密码框，请手动接管");
             }
             case "back" -> display.key(run, KEY_BACK);
@@ -126,10 +128,11 @@ final class BackgroundActions {
     private static void verifyTarget(BackgroundDisplay display, Action action, RunState run, DisplaySession session,
         ScreenService.Frame planned, boolean approved) throws Exception {
         String foreground = display.foregroundPackage(run);
-        String tree = ScreenService.treeOnDisplay(session.displayId, foreground);
+        var nodes = new java.util.ArrayList<ScreenService.NodeInfo>();
+        String tree = ScreenService.treeOnDisplay(session.displayId, foreground, nodes);
         ScreenService.Frame current = new ScreenService.Frame(planned == null ? "" : planned.image(), tree,
             session.width, session.height, foreground, planned == null ? session.width : planned.imageWidth(),
-            planned == null ? session.height : planned.imageHeight(), session.displayId, session.generation);
+            planned == null ? session.height : planned.imageHeight(), session.displayId, session.generation, nodes);
         if (planned != null && !PageGuard.canExecute(action, planned, current)) {
             PhoneUseLog.event("action_skipped", "reason", "target_changed", "displayId", session.displayId);
             throw new ScreenService.ObservationChanged();

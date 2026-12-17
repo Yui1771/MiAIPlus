@@ -4,11 +4,11 @@
 
 ## 配置与前置条件
 
-- 模块 UID（`io.github.miaiplus`）需要 root 授权；helper 由模块启动。
+- 启动 helper 的应用需要 root 授权。普通版为 `io.github.miaiplus`，[电脑控屏共存版](../tools/phone-use-mcp/README.md) 为 `io.github.miaiplus.pc`，两者分别授权。
 - 创建屏幕时设备必须解锁，否则返回 `DEVICE_LOCKED`。运行中锁屏沿用现有行为。
 - 平台必须提供并回读确认 `OWN_FOCUS`、`STEAL_TOP_FOCUS_DISABLED` 与 `MotionEvent.FLAG_NO_FOCUS_CHANGE`；缺少时拒绝建屏。未回移植焦点能力的 Android 13 仅支持前台控屏。
 - 画布默认 `1080x1920@320`，宽高范围 320–4096 像素、密度 80–1000 dpi。设置页可填入物理屏参数，保存后用于新会话和探测；自定义画布尚未实机验收。
-- 同一模块只运行一个后台会话。后台故障停止任务，只有下文的应用冲突交接允许切换主屏。
+- 同一实例的前后台控屏会话互斥。后台故障停止任务。下文的应用冲突交接适用于小爱，电脑端后台任务遇到冲突直接停止。
 
 间歇性空树、输入或截图问题，可在「首页 → 日志 → 更多」或「控屏 → 诊断」开启 [详细日志](phone-use-logging.md)，按任务和观察编号定位。
 

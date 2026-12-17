@@ -423,7 +423,11 @@ class SettingsState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun stopTest() { BridgeProvider.cancelActive("settings_stop"); result = "已请求停止" }
+    fun stopTest(id: String) {
+        // The displayed test can finish and yield the screen before the next poll.
+        if (attempt { context.contentResolver.call(BridgeProvider.URI, "cancel", id, null) } && job == id)
+            result = "已请求停止"
+    }
 }
 
 data class BackgroundCheck(val title: String, val summary: String) {

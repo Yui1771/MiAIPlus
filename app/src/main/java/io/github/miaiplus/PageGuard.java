@@ -1,7 +1,10 @@
 package io.github.miaiplus;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -67,6 +70,11 @@ final class PageGuard {
         Node oldTarget = target(oldCover), newTarget = target(newCover);
         if (!Objects.equals(oldTarget, newTarget)) return "target_changed";
         if (oldTarget != null && oldTarget.metadata().contains("enabled=false")) return "target_disabled";
+        if (action.data.optBoolean("_pc_label")) {
+            // Identical flat rows can be reparented between observation and injection.
+            LabelParent parent = oldTarget == null ? null : labelParents(before).get(oldTarget.signature());
+            if (parent == null || !parent.equals(labelParents(current).get(oldTarget.signature()))) return "label_parent_changed";
+        }
         String cover = coverChange(oldCover, newCover, oldTarget, before, current, x, y);
         if (cover != null) return cover;
         // A canvas has no semantic target. Anchor the point and a surrounding margin in the actual JPEG,
@@ -118,6 +126,10 @@ final class PageGuard {
     }
 
     private static List<Node> nodes(String tree) {
+        return nodes(tree, false);
+    }
+
+    private static List<Node> nodes(String tree, boolean keepEmptyRows) {
         List<Node> result = new ArrayList<>();
         if (tree == null || tree.isEmpty()) return result;
         for (String line : tree.split("\\n")) {
@@ -126,7 +138,7 @@ final class PageGuard {
             try {
                 int left = Integer.parseInt(match.group(2)), top = Integer.parseInt(match.group(3));
                 int right = Integer.parseInt(match.group(4)), bottom = Integer.parseInt(match.group(5));
-                if (right <= left || bottom <= top) continue;
+                if (!keepEmptyRows && (right <= left || bottom <= top)) continue;
                 String suffix = match.group(6);
                 int text = suffix.indexOf(" text="), description = suffix.indexOf(" description=");
                 int contentStart = text < 0 ? description : description < 0 ? text : Math.min(text, description);
@@ -138,6 +150,51 @@ final class PageGuard {
             }
         }
         return result;
+    }
+
+    record LabelParent(String signature, Boolean checked) { }
+
+    /** Compose often puts a label inside a separate clickable container. Never infer ownership from bounds. */
+    static Map<String, LabelParent> labelParents(ScreenService.Frame frame) {
+        if (frame.nodes().isEmpty()) return Map.of();
+        List<Node> rows = nodes(frame.tree(), true);
+        if (rows.size() != frame.nodes().size()) return Map.of();
+        Map<String, LabelParent> parents = new HashMap<>();
+        for (int index = 0; index < rows.size(); index++) {
+            Node label = rows.get(index);
+            if (!label.labeled() || label.flag("clickable") || label.flag("editable")
+                || label.left < 0 || label.top < 0 || label.right > frame.width() || label.bottom > frame.height()
+                || label.left >= label.right || label.top >= label.bottom) continue;
+            LabelParent parent = labelParent(rows, frame.nodes(), index);
+            if (parent != null) parents.put(label.signature(), parent);
+        }
+        return parents;
+    }
+
+    private static LabelParent labelParent(List<Node> rows, List<ScreenService.NodeInfo> info, int index) {
+        Node label = rows.get(index);
+        LabelParent parent = null;
+        Set<Integer> chain = new HashSet<>();
+        for (int row = index; row != -1; row = info.get(row).parent()) {
+            if (row < 0 || info.get(row).parent() >= row || info.get(row).window() != info.get(index).window()) return null;
+            Node node = rows.get(row);
+            if (!node.flag("enabled=true") || node.password() || node.flag("editable")
+                || node.left > label.left || node.top > label.top || node.right < label.right || node.bottom < label.bottom)
+                return null;
+            chain.add(row);
+            if (node.flag("clickable")) {
+                if (parent != null || node.content().equals(label.content())) return null;
+                parent = new LabelParent(node.signature(), info.get(row).checked());
+            }
+        }
+        if (parent == null) return null;
+        for (int row = 0; row < rows.size(); row++) {
+            Node other = rows.get(row);
+            if (!chain.contains(row) && other.left < other.right && other.top < other.bottom
+                && other.left < label.right && other.top < label.bottom
+                && other.right > label.left && other.bottom > label.top) return null;
+        }
+        return parent;
     }
 
     private static List<Node> covering(List<Node> nodes, double x, double y) {

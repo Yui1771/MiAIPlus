@@ -1,12 +1,24 @@
 package io.github.miaiplus
 
+import android.content.Intent
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.preference.ArrowPreference
+
+internal val isStandalonePcBuild = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID.endsWith(".pc")
+
+@Composable
+internal fun PcBridgeEntry() {
+    val context = LocalContext.current
+    ArrowPreference(title = "电脑控屏", summary = "通过 ADB 连接电脑上的 Agent", onClick = {
+        context.startActivity(Intent().setClassName(context, "io.github.miaiplus.PcBridgeActivity"))
+    })
+}
 
 /** Live diagnostics. Polled lightly only while this page is visible. */
 @Composable
@@ -24,6 +36,7 @@ internal fun StatusPage(state: SettingsState, openSettings: (Boolean) -> Unit, n
     Section("测试") {
         ArrowPreference(title = "直接测试", summary = "用已保存的外部模型执行一次", onClick = { nav.open(Route.Test) })
         ArrowPreference(title = "虚拟屏", summary = "画布与能力检测", onClick = { nav.open(Route.Virtual) })
+        if (BuildConfig.DEBUG) PcBridgeEntry()
     }
 }
 
@@ -41,9 +54,10 @@ internal fun TestPage(state: SettingsState, onScreenTask: () -> Unit) {
             TextField(value = state.query, onValueChange = { state.query = it },
                 label = if (state.testMode == 0) "想在手机上做什么？" else "输入问题",
                 modifier = Modifier.fillMaxWidth(), minLines = 3, enabled = idle)
-            if (state.job == null) PrimaryButton(if (state.starting) "正在启动…" else "开始测试", { state.startTest(onScreenTask) },
+            val job = state.job
+            if (job == null) PrimaryButton(if (state.starting) "正在启动…" else "开始测试", { state.startTest(onScreenTask) },
                 Modifier.fillMaxWidth(), enabled = state.query.isNotBlank() && !state.starting)
-            else TextButton("停止任务", { state.stopTest() }, Modifier.fillMaxWidth())
+            else TextButton("停止任务", { state.stopTest(job) }, Modifier.fillMaxWidth())
         }
     }
     if (state.result.isNotBlank()) Section(if (state.job == null) "结果" else "执行中") {

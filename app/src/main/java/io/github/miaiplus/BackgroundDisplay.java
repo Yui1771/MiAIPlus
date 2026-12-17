@@ -173,9 +173,15 @@ public final class BackgroundDisplay implements AutoCloseable {
         if (classpath == null || !new File(classpath).isFile())
             throw new IllegalStateException(ERROR_BACKEND_DIED + "：无法定位模块代码路径");
         // The classpath is the installed APK path from the package manager; no user or model text reaches this command.
-        Process process = new ProcessBuilder("su", "-c",
-            "CLASSPATH='" + classpath + "' /system/bin/app_process /system/bin io.github.miaiplus.helper.DisplayHelper")
-            .redirectErrorStream(false).start();
+        Process process;
+        try {
+            process = new ProcessBuilder("su", "-c",
+                "CLASSPATH='" + classpath + "' /system/bin/app_process /system/bin io.github.miaiplus.helper.DisplayHelper")
+                .redirectErrorStream(false).start();
+        } catch (IOException unavailable) {
+            throw new IllegalStateException(ERROR_PERMISSION + "：无法启动 su，请检查 "
+                + context.getPackageName() + " 的 root 授权", unavailable);
+        }
         // The child's stdin is this protocol's command channel, so it must stay open: closing it here makes the
         // helper see end-of-input and exit before it answers anything, which surfaces as an IOException on the
         // first command. It closes on its own when this process dies, which is what tears the display down.
@@ -214,6 +220,8 @@ public final class BackgroundDisplay implements AutoCloseable {
     private JSONObject requestLocked(RunState run, String verb, String arguments) throws Exception {
         if (closed) throw new IllegalStateException(ERROR_BACKEND_DIED + "：后台显示已关闭");
         if (!helper.isAlive()) throw new IllegalStateException(ERROR_BACKEND_DIED + "：后台显示进程已退出");
+        // Cancellation can arrive while a target is being rechecked or while waiting for requestLock.
+        if (run != null) run.check();
         long token = System.nanoTime();
         toHelper.write(token + " " + verb + (arguments == null || arguments.isEmpty() ? "" : " " + arguments));
         toHelper.newLine();
@@ -286,12 +294,13 @@ public final class BackgroundDisplay implements AutoCloseable {
             byte[] bytes = java.nio.file.Files.readAllBytes(jpeg.toPath());
             if (bytes.length == 0) throw new IllegalStateException(ERROR_DISPLAY_LOST + "：后台截图内容为空");
             String foreground = reply.optString("foreground");
-            String tree = ScreenService.treeOnDisplay(session.displayId, foreground);
-            ScreenService.Frame frame = ScreenService.Frame.background(
+            var nodes = new java.util.ArrayList<ScreenService.NodeInfo>();
+            String tree = ScreenService.treeOnDisplay(session.displayId, foreground, nodes);
+            ScreenService.Frame frame = new ScreenService.Frame(
                 android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP), tree,
-                reply.optInt("displayWidth", session.width), reply.optInt("displayHeight", session.height),
+                reply.optInt("displayWidth", session.width), reply.optInt("displayHeight", session.height), foreground,
                 reply.optInt("imageWidth", session.width), reply.optInt("imageHeight", session.height),
-                foreground, session.displayId, session.generation);
+                session.displayId, session.generation, nodes);
             PhoneUseLog.frame(frame);
             PhoneUseLog.event("capture_complete", "displayId", session.displayId, "captureSource", reply.optString("source"),
                 "frames", reply.optString("frames"), "durationMs", android.os.SystemClock.elapsedRealtime() - started);

@@ -6,6 +6,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Rect;
 import android.util.Base64;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.lang.reflect.Constructor;
@@ -36,10 +37,12 @@ public class ScreenServiceTest {
     private ScreenService service;
     private AccessibilityWindowInfo window;
     private AccessibilityNodeInfo root;
+    private RunState run;
 
     @Before public void setUp() {
         service = Robolectric.buildService(ScreenService.class).create().get();
         ScreenService.instance = service;
+        run = new RunState("screen", android.os.Process.myUid());
         root = inputNode(false, "");
         window = AccessibilityWindowInfo.obtain();
         Shadows.shadowOf(window).setId(42);
@@ -49,6 +52,8 @@ public class ScreenServiceTest {
     }
 
     @After public void tearDown() {
+        FocusNodeShadow.onTraversal = null;
+        FocusNodeShadow.onFocus = null;
         ScreenService.instance = null;
         io.github.miaiplus.Config.prefs(service).edit().remove(io.github.miaiplus.Config.PHONE_USE_LOG_KEY).commit();
     }
@@ -118,7 +123,7 @@ public class ScreenServiceTest {
         assertEquals(before, ScreenService.treeOnDisplay(7, PACKAGE));
         AccessibilityNodeInfo field = inputNode(true, "private-existing-input");
         Shadows.shadowOf(root).addChild(field);
-        assertFalse(ScreenService.setTextOnDisplay(7, PACKAGE, "private-replacement"));
+        assertFalse(ScreenService.setTextOnDisplay(7, PACKAGE, "private-replacement", run));
         assertTrue(Shadows.shadowOf(field).getPerformedActions().isEmpty());
         assertEquals("private-existing-input", field.getText().toString());
         String logs = org.robolectric.shadows.ShadowLog.getLogsForTag(PhoneUseLog.TAG).toString();
@@ -165,7 +170,7 @@ public class ScreenServiceTest {
             return true;
         });
 
-        assertTrue(ScreenService.setTextOnDisplay(7, PACKAGE + "/.FormActivity", "目标字段"));
+        assertTrue(ScreenService.setTextOnDisplay(7, PACKAGE + "/.FormActivity", "目标字段", run));
         assertEquals("", next.getText().toString());
         assertEquals(1, performed[0]);
 
@@ -179,6 +184,80 @@ public class ScreenServiceTest {
             AccessibilityNodeInfo.class, AccessibilityNodeInfo.class);
         read.setAccessible(true);
         assertNull(read.invoke(null, otherRoot, original));
+    }
+
+    @Test public void missingFocusedRootAndStaleActiveRootHaveTheSameTransientFailureType() {
+        Shadows.shadowOf(window).setFocused(true);
+        Shadows.shadowOf(window).setRoot(null);
+        Shadows.shadowOf(service).setWindows(List.of(window));
+        assertThrows(ScreenService.WindowUnavailable.class, () -> service.capture(run));
+
+        Shadows.shadowOf(service).setWindows(List.of());
+        Shadows.shadowOf(root).setRefreshReturnValue(false);
+        Shadows.shadowOf(service).setRootInActiveWindow(root);
+        assertThrows(ScreenService.WindowUnavailable.class, () -> service.capture(run));
+    }
+
+    @Test public void cancellationDuringFocusLookupPreventsForegroundAndBackgroundEdits() throws Exception {
+        root.setEditable(true);
+        root.setFocused(true);
+        ScreenService.Frame planned = physicalFrame();
+        Action type = new Action(new JSONObject().put("action", "type").put("text", "新内容"));
+        FocusNodeShadow.onFocus = run::cancel;
+        assertThrows(CancellationException.class, () -> service.execute(type, planned, run));
+        RunState background = new RunState("background", 1);
+        FocusNodeShadow.onFocus = background::cancel;
+        assertThrows(CancellationException.class, () -> ScreenService.setTextOnDisplay(7, PACKAGE, "新内容", background));
+        assertTrue(Shadows.shadowOf(root).getPerformedActions().isEmpty());
+    }
+
+    @Test public void cancellingDuringTheFinalTreeReadWithholdsTheGesture() throws Exception {
+        root.setClickable(true);
+        root.setText("搜索");
+        ScreenService.Frame planned = physicalFrame();
+        FocusNodeShadow.onTraversal = run::cancel;
+        assertThrows(CancellationException.class, () -> service.execute(tap(), planned, run));
+        assertTrue(Shadows.shadowOf(service).getGesturesDispatched().isEmpty());
+    }
+
+    @Test public void ordinaryEditsUseOneLiveTreeAndNavigationStillChecksTheWindowOwner() throws Exception {
+        root.setEditable(true);
+        root.setFocused(true);
+        ScreenService.Frame planned = physicalFrame();
+        int[] reads = {0};
+        FocusNodeShadow.onTraversal = () -> reads[0]++;
+        Shadows.shadowOf(root).setOnPerformActionListener((action, args) -> action == AccessibilityNodeInfo.ACTION_SET_TEXT);
+        service.execute(new Action(new JSONObject().put("action", "type").put("text", "内容")), planned, run);
+        assertEquals(1, reads[0]);
+        assertEquals(List.of(AccessibilityNodeInfo.ACTION_SET_TEXT), Shadows.shadowOf(root).getPerformedActions());
+        root.setPackageName("another.app");
+        Action back = new Action(new JSONObject().put("action", "back"));
+        assertThrows(ScreenService.ObservationChanged.class, () -> service.execute(back, planned, run));
+        assertTrue(Shadows.shadowOf(service).getGlobalActionsPerformed().isEmpty());
+    }
+
+    @Test public void approvalIsRecheckedWhenTheSameSecurityWindowChangesAfterPreflight() throws Exception {
+        root.setPackageName("com.miui.securitycenter");
+        root.setViewIdResourceName("com.miui.securitycenter:id/permission_group_title");
+        root.setText("相机");
+        ScreenService.Frame planned = physicalFrame();
+        int[] reads = {0};
+        FocusNodeShadow.onTraversal = () -> {
+            if (++reads[0] == 1) root.setText("位置");
+        };
+        Action swipe = new Action(new JSONObject("{action:'swipe',start:[500,700],end:[500,200]}"));
+        assertThrows(ScreenService.ObservationChanged.class, () -> service.execute(swipe, planned, run, true));
+        assertEquals(2, reads[0]);
+        assertTrue(Shadows.shadowOf(service).getGesturesDispatched().isEmpty());
+    }
+
+    private ScreenService.Frame physicalFrame() {
+        Rect bounds = service.getSystemService(WindowManager.class).getMaximumWindowMetrics().getBounds();
+        root.setClassName("android.view.View");
+        root.setBoundsInScreen(bounds);
+        root.setEnabled(true);
+        Shadows.shadowOf(service).setRootInActiveWindow(root);
+        return ScreenService.Frame.physical("image", dump(root), bounds.width(), bounds.height(), root.getPackageName().toString());
     }
 
     @Test public void expandedAdPreservesNavigationAndOverlayChecksWithinTheNodeBudget() throws Exception {
@@ -283,14 +362,23 @@ public class ScreenServiceTest {
         return new ScreenService.Frame("image", tree, 1000, 1000, "app", 1000, 1000, 0, "");
     }
 
-    /** Android normally answers this query over accessibility IPC; only focus lookup is supplied by the fixture. */
+    /** Simulate changes while the main thread reads a node across accessibility IPC. */
     @Implements(AccessibilityNodeInfo.class)
     public static class FocusNodeShadow extends ShadowAccessibilityNodeInfo {
         @RealObject private AccessibilityNodeInfo node;
+        static Runnable onTraversal, onFocus;
+
+        @Override @Implementation protected int getChildCount() {
+            if (onTraversal != null) onTraversal.run();
+            return super.getChildCount();
+        }
 
         @Implementation protected AccessibilityNodeInfo findFocus(int focus) {
             if (focus != AccessibilityNodeInfo.FOCUS_INPUT) return null;
-            if (node.isFocused()) return node;
+            if (node.isFocused()) {
+                if (onFocus != null) onFocus.run();
+                return node;
+            }
             for (int index = 0; index < node.getChildCount(); index++) {
                 AccessibilityNodeInfo child = node.getChild(index);
                 AccessibilityNodeInfo focused = child == null ? null : child.findFocus(focus);

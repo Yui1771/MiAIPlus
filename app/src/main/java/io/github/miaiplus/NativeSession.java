@@ -17,6 +17,21 @@ public final class NativeSession {
     // ownership visible throughout that asynchronous cleanup without making IPC wait on this class monitor.
     private static volatile boolean closing;
     private static final int MAX_COORDINATE_CORRECTIONS = 2;
+
+    /** An in-process planner consumes the actual observation instead of a XiaoAI tool message. */
+    interface Controller {
+        void attach(String task);
+        void checkConnected();
+        void checkAction();
+        void checkFrame(ScreenService.Frame frame, RunState run) throws Exception;
+        boolean includeApps();
+        boolean hasWaitCondition();
+        View observe(Step step, RunState run, Capture capture) throws Exception;
+    }
+    interface Capture { ScreenService.Frame read() throws Exception; }
+    record Step(String session, String status, String detail, int steps, int maxSteps, String apps) { }
+    record View(ScreenService.Frame frame, NodeTargets targets) { }
+
     private static final class State {
         final String id = UUID.randomUUID().toString();
         final String goal;
@@ -24,6 +39,7 @@ public final class NativeSession {
         final ScreenService screen;
         final int maxSteps;
         final String sourceTool;
+        Controller controller;
         String permissionMode = Config.PHONE_USE_PERMISSION_MANUAL;
         final ActionPermissionReview permissionReview = new ActionPermissionReview();
         JSONObject reviewChallenge;
@@ -46,19 +62,25 @@ public final class NativeSession {
         }
     }
     public static synchronized String handle(Config config, String query, int owner) throws Exception {
-        return handle(config, query, owner, null, config.backgroundDisplay, "");
+        return handle(config, query, owner, null, config.backgroundDisplay, "", null);
     }
     static synchronized String handle(Config config, String query, RunState caller, boolean background, String sourceTool) throws Exception {
-        return handle(config, query, caller.owner, caller, background, sourceTool);
+        return handle(config, query, caller.owner, caller, background, sourceTool, null);
     }
-    private static String handle(Config config, String query, int owner, RunState caller, boolean background, String sourceTool) throws Exception {
+    static synchronized String handle(Config config, String query, RunState caller, boolean background,
+            String sourceTool, Controller controller) throws Exception {
+        return handle(config, query, caller.owner, caller, background, sourceTool, controller);
+    }
+    private static String handle(Config config, String query, int owner, RunState caller, boolean background,
+            String sourceTool, Controller controller) throws Exception {
         executing = true;
         try (PhoneUseLog.Scope ignored = PhoneUseLog.scope(caller == null ? "" : caller.id, 0)) {
-            return handleStep(config, query, owner, caller, background, sourceTool);
+            return handleStep(config, query, owner, caller, background, sourceTool, controller);
         }
         finally { executing = false; }
     }
-    private static String handleStep(Config config, String query, int owner, RunState caller, boolean background, String sourceTool) throws Exception {
+    private static String handleStep(Config config, String query, int owner, RunState caller, boolean background,
+            String sourceTool, Controller controller) throws Exception {
         // A step past its own budget stops this session instead of leaving a stale one for the next call to trip
         // over. The budget is per step (see RunState), so reaching it here means the step genuinely stalled.
         if (active != null && active.run.cancelled.get()) close();
@@ -76,8 +98,11 @@ public final class NativeSession {
                 if (s != null) throw new IllegalStateException("已有控屏会话，请先停止");
                 ScreenService screen = ScreenService.instance;
                 if (screen == null || !ScreenService.isHealthy()) throw new IllegalStateException("MiAIPlus 无障碍未连接或已失效，请开启服务或 root 任务前检查");
-                s = new State(query, owner, config.maxSteps, screen, background, sourceTool); active = s;
-                s.permissionMode = config.phoneUsePermissionMode;
+                s = new State(query, owner, config.maxSteps, screen, background, sourceTool);
+                s.controller = controller;
+                s.launchPolicy.allowHandoff = controller == null;
+                s.permissionMode = controller == null ? config.phoneUsePermissionMode : Config.PHONE_USE_PERMISSION_MANUAL;
+                active = s;
                 PhoneUseLog.bind(s.id, 0);
                 PhoneUseLog.event("session_start", "planner", "native", "background", background, "tool", sourceTool,
                     "caller", caller == null ? "" : PhoneUseLog.reference(caller.id), "maxSteps", s.maxSteps);
@@ -95,11 +120,12 @@ public final class NativeSession {
                     s.run.progress = "正在准备后台显示";
                     s.display = BackgroundDisplay.open(screen, s.run, config);
                 }
-                s.run.pause(800);
-                availableApps = "可启动应用（launch 使用包名）：\n" + screen.apps();
+                if (controller == null) s.run.pause(800);
+                if (controller == null || controller.includeApps()) availableApps = screen.apps();
             } else step: {
                 JSONObject request = new JSONObject(query.substring(9));
                 verifyContinuation(s, request, owner, sourceTool);
+                if (s.controller != controller) throw new IllegalStateException("控屏会话归属不匹配");
                 PhoneUseLog.bind(s.id, s.steps + 1);
                 PhoneUseLog.event("step_start", "background", s.background, "tool", sourceTool,
                     "caller", caller == null ? "" : PhoneUseLog.reference(caller.id));
@@ -107,6 +133,10 @@ public final class NativeSession {
                 if (caller != null) cancellation = bindCaller(s, caller);
                 extendBudget(s);
                 s.run.check();
+                if (controller != null && !request.has("action")) {
+                    executionStatus = "observed";
+                    break step;
+                }
                 JSONObject actionData = request.optJSONObject("action");
                 String actionName = actionData == null ? "" : actionData.optString("action")
                     .toLowerCase(java.util.Locale.ROOT).replace(' ', '_');
@@ -197,7 +227,10 @@ public final class NativeSession {
                         if (manual) {
                             s.permissionReview.clear(); s.reviewChallenge = null;
                             s.run.progress = "等待确认：" + intent;
-                            if (!s.screen.confirm(PhoneUsePermissionPolicy.confirmationMessage(action, s.frame), s.run))
+                            boolean accepted = controller == null
+                                ? s.screen.confirm(PhoneUsePermissionPolicy.confirmationMessage(action, s.frame), s.run)
+                                : s.screen.confirmOnDevice(PhoneUsePermissionPolicy.deviceConfirmation(action, s.frame), s.run);
+                            if (!accepted)
                                 throw new IllegalStateException("操作已取消");
                             reviewedObservation = null; // User decisions require a fresh post-confirmation frame.
                             approved = true;
@@ -207,6 +240,7 @@ public final class NativeSession {
                         s.permissionReview.clear(); s.reviewChallenge = null;
                     }
                     if (!awaitingReview) {
+                        if (controller != null) controller.checkConnected();
                         s.steps++;
                         handoffPackage = s.background
                             ? BackgroundActions.foregroundHandoff(s.display, action, s.run, s.launchPolicy) : null;
@@ -224,11 +258,9 @@ public final class NativeSession {
                             executionStatus = "handoff";
                         } else {
                             boolean ready = true;
-                            if (PageGuard.needsFreshFrame(action.name)) {
-                                ScreenService.Frame current = reviewedObservation == null ? observe(s) : reviewedObservation;
-                                ready = canExecuteReviewed(action, s.frame, current, approved);
-                                s.frame = current;
-                            } else if (!Set.of("launch", "home", "back", "wait").contains(action.name)) {
+                            // Local controllers must revalidate window protection even for navigation.
+                            if (!action.name.equals("wait") && (controller != null
+                                    || !Set.of("launch", "home", "back").contains(action.name))) {
                                 ScreenService.Frame current = reviewedObservation == null ? observe(s) : reviewedObservation;
                                 ready = canExecuteReviewed(action, s.frame, current, approved);
                                 s.frame = current;
@@ -243,6 +275,7 @@ public final class NativeSession {
                                     String fingerprint = action.fingerprint() + s.frame.foreground() + s.frame.tree();
                                     s.repeats = fingerprint.equals(s.previous) ? s.repeats + 1 : 0; s.previous = fingerprint;
                                     if (s.repeats >= 3) throw new IllegalStateException("连续动作没有进展，已停止");
+                                    if (controller != null) controller.checkAction();
                                     if (s.background) {
                                         BackgroundActions.execute(s.display, action, s.run, config, s.frame, approved);
                                         s.launchPolicy.used(action);
@@ -257,11 +290,20 @@ public final class NativeSession {
                         }
                     }
                 }
-                s.run.pause(800);
+                if (controller == null || !controller.hasWaitCondition()) s.run.pause(800);
                 s.run.progress = awaitingReview ? "等待模型审计本次操作"
                     : skipped.isEmpty() ? TaskProgress.waiting(intent) : "页面已刷新，等待重新规划";
                 // This step completed, so the session is alive: give the next one a full budget.
                 extendBudget(s);
+            }
+            if (controller != null) {
+                State current = s;
+                Step result = new Step(s.id, executionStatus, skipped, s.steps, s.maxSteps, availableApps);
+                View view = controller.observe(result, s.run, () -> observe(current));
+                s.run.check();
+                s.frame = view.frame();
+                s.targets = view.targets();
+                return "CONTINUE";
             }
             s.frame = observe(s);
             if (handoffPackage != null) BackgroundActions.verifyHandoffFrame(s.frame, handoffPackage);
@@ -293,7 +335,8 @@ public final class NativeSession {
                 + "tap/double_tap/long_press优先原样提交本次树节点的target代替element；不能与坐标同时提交，target无需coordinate_space。每次新观察使旧target失效；没有target时再用坐标。"
                 + "每次仅一个动作；结构化控屏工具默认按附图真实JPEG像素输入element/start/end，coordinate_space=image_pixels；也可选screen_pixels对应树的实际屏幕像素，或normalized对应0..1000。旧controlApp默认归一化0..1000。输入先点击聚焦，type替换内容。"
                 + "控屏会话内打开应用统一使用action=launch及app包名，不要另调app start、打开应用工具或自行拼接Intent；只有新观察确认目标前台才算已打开。可读取系统弹窗，按用户目标自主选择打开哪个应用；尚待选择时继续同一会话，不要误报启动成功。"
-                + availableApps + "\n"
+                + (executionStatus.equals("initial")
+                    ? "可启动应用（launch 使用包名）：\n" + availableApps : "") + "\n"
                 + "支持tap,double_tap,long_press,swipe(start/end),type(text),launch(app包名),back,home,wait,finish(message),take_over(message),ask_user(message)。"
                 + ScreenGrounding.POLICY
                 + "只有新观察确认目标完成才finish；付款、发送、删除等提交加requires_confirmation=true及message说明。"
@@ -402,6 +445,7 @@ public final class NativeSession {
             synchronized (NativeSession.class) {
                 if (active == s) close();
             }
+            if (s.controller != null) BridgeProvider.onLocalSessionClosed();
         });
     }
     /**
@@ -409,11 +453,16 @@ public final class NativeSession {
      * screen, so a background task cannot observe or act on what the user is doing.
      */
     private static ScreenService.Frame observe(State s) throws Exception {
-        if (!s.background) return s.screen.capture(s.run);
-        BackgroundDisplay display = s.display;
-        if (display == null || !display.isOpen())
-            throw new IllegalStateException(BackgroundDisplay.ERROR_BACKEND_DIED + "：后台显示已关闭，任务已停止");
-        return display.observe(s.run);
+        if (s.controller != null) s.controller.checkConnected();
+        ScreenService.Frame frame;
+        if (s.background) {
+            BackgroundDisplay display = s.display;
+            if (display == null || !display.isOpen())
+                throw new IllegalStateException(BackgroundDisplay.ERROR_BACKEND_DIED + "：后台显示已关闭，任务已停止");
+            frame = display.observe(s.run);
+        } else frame = s.screen.capture(s.run);
+        if (s.controller != null) s.controller.checkFrame(frame, s.run);
+        return frame;
     }
     private static void close() {
         closing = true;
@@ -452,6 +501,6 @@ public final class NativeSession {
         return s != null && s.run.owner == owner && !s.run.cancelled.get()
             && android.os.SystemClock.elapsedRealtime() < s.run.deadline ? s.id : "";
     }
-    public static boolean hasPendingOperation() { return executing || hasActiveSession() || closing; }
+    public static boolean hasPendingOperation() { return executing || active != null || closing; }
     public static String progress() { State s = active; return s == null ? "" : s.run.progress; }
 }

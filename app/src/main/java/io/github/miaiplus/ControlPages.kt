@@ -26,7 +26,8 @@ internal fun ControlPage(state: SettingsState, openSettings: (Boolean) -> Unit, 
     var steps by remember { mutableStateOf("") }
     Group {
         SwitchPreference(title = "启用控屏工具", checked = state.config.enabled,
-            summary = "更改后重启小爱", onCheckedChange = { state.setOption("enabled", it) })
+            summary = if (isStandalonePcBuild) null else "更改后重启小爱",
+            onCheckedChange = { state.setOption("enabled", it) })
     }
     Section("执行") {
         val eta = state.config.protocol == EtaAgent.PROTOCOL

@@ -17,8 +17,10 @@ public final class TaskProgress {
     public static String intent(Action action) {
         Object supplied = action.data.opt("intent");
         String value = supplied instanceof String ? compact((String)supplied) : "";
-        if (!value.isEmpty()) return value;
-        return switch (action.name) {
+        return value.isEmpty() ? defaultIntent(action.name) : value;
+    }
+    static String defaultIntent(String name) {
+        return switch (name) {
             case "tap" -> "点击目标控件";
             case "double_tap" -> "双击目标控件";
             case "long_press" -> "长按目标控件";
