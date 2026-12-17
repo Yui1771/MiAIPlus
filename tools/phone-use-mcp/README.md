@@ -6,7 +6,7 @@ PC 上的 Agent 负责规划，手机上的 MiAIPlus 执行动作并返回新一
 
 仅限已获手机授权的受信任电脑。通过 USB 调试或无线调试连接手机，运行 `adb devices` 确认设备状态为 `device`，将下方命令中的 `SERIAL` 换成目标序列号。
 
-从 1.0.5 起，Release、Preview 和 Debug 共用 v2 协议。请从同一版本的源码中获取电脑脚本。从 1.0.4 升级时请同时更新两端并重新配对。
+Release、Preview 和 Debug 共用 v2 协议。请从同一发布页下载手机 APK 和包含电脑脚本的源码。从旧版协议升级时，请同时更新两端并重新配对。
 
 普通版（`io.github.miaiplus`）同时提供小爱模块。共存版（`io.github.miaiplus.pc`）独立安装，首页顶部有「电脑控屏」入口，不注册第二个 LSPosed 模块。两个包均显示为「MiAIPlus」。以下示例使用共存版，普通版去掉 `-PphoneUseStandalone=true`、`--standalone` 和 `standalone=True`。
 

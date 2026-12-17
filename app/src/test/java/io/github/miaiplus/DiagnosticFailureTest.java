@@ -181,6 +181,21 @@ public final class DiagnosticFailureTest {
         assertFalse(environment.toString().contains("/private/path"));
     }
 
+    @Test public void commitVersionsDistinguishHooksWithTheSameVersionCode() throws Exception {
+        String revision = BuildConfig.VERSION_NAME.equals("123abcd") ? "456def0" : "123abcd";
+        JSONObject status = new JSONObject().put("moduleVersionCode", BuildConfig.VERSION_CODE)
+            .put("moduleVersionName", revision).put("hostVersionName", revision);
+        preferences.edit().putString("hook_status", status.toString()).commit();
+        JSONObject hook = DiagnosticEnvironment.snapshot(context()).getJSONObject("hook");
+        assertTrue(hook.getBoolean("versionSkew"));
+        assertEquals(revision, hook.getJSONObject("status").getString("moduleVersionName"));
+        assertFalse(hook.getJSONObject("status").has("hostVersionName"));
+
+        status.remove("moduleVersionName");
+        preferences.edit().putString("hook_status", status.toString()).commit();
+        assertFalse(DiagnosticEnvironment.snapshot(context()).getJSONObject("hook").getBoolean("versionSkew"));
+    }
+
     @Test public void brokenConfigurationAndHookStateDoNotPreventOtherDiagnosticSections() throws Exception {
         preferences.edit().putString("maxSteps", "private-invalid-type")
             .putString("hook_status", "private-invalid-json").commit();

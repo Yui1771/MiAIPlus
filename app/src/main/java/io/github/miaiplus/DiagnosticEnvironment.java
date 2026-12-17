@@ -117,8 +117,11 @@ final class DiagnosticEnvironment {
         if (status != null) {
             JSONObject value = BridgeProvider.sanitizeHookStatus(new JSONObject(status));
             hook.put("status", value).put("statusAt", statusAt).put("statusAgeMs", now - statusAt);
-            if (value.has("moduleVersionCode"))
-                hook.put("versionSkew", value.optLong("moduleVersionCode") != BuildConfig.VERSION_CODE);
+            if (value.has("moduleVersionCode")) {
+                String name = value.optString("moduleVersionName", BuildConfig.VERSION_NAME);
+                hook.put("versionSkew", value.optLong("moduleVersionCode") != BuildConfig.VERSION_CODE
+                    || !BuildConfig.VERSION_NAME.equals(name));
+            }
         }
         String reload = prefs.getString("hook_reload", null);
         // A refused or failed hot reload leaves XiaoAi on its previous module code until it restarts.

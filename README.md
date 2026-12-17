@@ -4,7 +4,7 @@
 
 [本分支 APK](https://github.com/Yui1771/MiAIPlus/releases) · [上游版本](https://github.com/astoHu1/MiAIPlus/releases) · [配置界面](docs/settings-ui.md) · [验证记录](docs/validation.md)
 
-从 1.0.5 起，Release 和 Debug 均支持电脑配对。Release 包同时提供小爱模块，使用本 fork 的独立签名，无法直接覆盖上游签名的安装包。Debug 共存包可独立安装。从 1.0.4 升级时请同步更新电脑脚本并重新配对。
+Release 和 Debug 均支持电脑配对。Release 包同时提供小爱模块，使用本 fork 的独立签名，无法直接覆盖上游签名的安装包。Debug 共存包可独立安装。本分支用提交哈希的前 7 位标识发布版本，请下载同一发布页的 APK 和配套源码。
 
 需要支持 miclaw 的 HyperOS 3+、支持 API 102 的 LSPosed 和超级小爱。模块启动时根据小爱实际提供的接口尝试加载，已适配 **8.2.65.4714、8.2.66.8912、8.3.30.4420 和 8.3.50.9319**。
 

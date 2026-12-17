@@ -135,7 +135,8 @@ public final class BridgeProvider extends ContentProvider {
             case "binding" -> text.matches("(?:(?:Missing host (?:class|method|field)|Missing compatible host (?:method|constructor)|Ambiguous host (?:overload|constructor)): )?"
                 + SYMBOL + "(?:\\((?:" + SYMBOL + "(?:\\[\\])*(?:, " + SYMBOL + "(?:\\[\\])*)*)?\\))?");
             case "optional" -> text.isEmpty() || text.matches("(?:error_handler|agent_error|agent_support)(?:,(?:error_handler|agent_error|agent_support)){0,2}");
-            case "hostVersionName", "moduleVersionName" -> text.matches("[0-9]+(?:\\.[0-9]+){1,5}(?:-(?:preview|debug|alpha|beta|rc)(?:[0-9.]*)?)?");
+            case "hostVersionName", "moduleVersionName" -> text.matches("[0-9]+(?:\\.[0-9]+){1,5}(?:-(?:preview|debug|alpha|beta|rc)(?:[0-9.]*)?)?")
+                || (key.equals("moduleVersionName") && text.matches("[0-9a-f]{7}"));
             case "frameworkVersion" -> text.matches("[vV]?[0-9]+(?:[._-][0-9]+)*(?:-(?:release|preview|debug|alpha|beta|rc)[0-9.]*)?(?: \\([0-9]+\\))?");
             default -> false;
         };

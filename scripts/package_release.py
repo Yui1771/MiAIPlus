@@ -2,16 +2,31 @@
 """Package only distributable project files, never the reverse-engineering workspace."""
 from pathlib import Path
 import hashlib
+import json
 import re
 import shutil
 import zipfile
 
+
+def apk_version(apk: Path) -> str:
+    metadata = json.loads(apk.with_name('output-metadata.json').read_text(encoding='utf-8'))
+    for element in metadata['elements']:
+        if element['outputFile'] == apk.name:
+            version = element['versionName']
+            if re.fullmatch(r'[0-9a-f]{7}|[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?', version):
+                return version
+    raise SystemExit(f'Missing or invalid version in build metadata for {apk.name}')
+
+
 root = Path(__file__).resolve().parents[1]
-version = re.search(r"versionName '([^']+)'", (root / 'app/build.gradle').read_text()).group(1)
+release = root / 'app/build/outputs/apk/release/app-release-unsigned.apk'
+preview = root / 'app/build/outputs/apk/preview/app-preview.apk'
+version = apk_version(release)
+if preview.is_file() and apk_version(preview) != version:
+    raise SystemExit('Rebuild Preview and Release with the same version before packaging')
 dist = root / 'dist'
 dist.mkdir(exist_ok=True)
-shutil.copyfile(root / 'app/build/outputs/apk/release/app-release-unsigned.apk', dist / f'MiAIPlus-{version}-unsigned.apk')
-preview = root / 'app/build/outputs/apk/preview/app-preview.apk'
+shutil.copyfile(release, dist / f'MiAIPlus-{version}-unsigned.apk')
 if preview.is_file():
     shutil.copyfile(preview, dist / f'MiAIPlus-{version}-preview.apk')
 files = ['.gitignore', 'AGENTS.md', 'README.md', 'LICENSE', 'NOTICE', 'settings.gradle', 'build.gradle', 'gradle.properties', 'gradlew', 'gradlew.bat', 'app/build.gradle', 'app/proguard-rules.pro']

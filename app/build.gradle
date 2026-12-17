@@ -4,6 +4,7 @@ plugins {
 }
 
 def phoneUseStandalone = providers.gradleProperty('phoneUseStandalone').getOrElse('false').toBoolean()
+def phoneUseCommitVersion = providers.gradleProperty('phoneUseCommitVersion').getOrElse('false').toBoolean()
 
 android {
     namespace 'io.github.miaiplus'
@@ -14,8 +15,16 @@ android {
         applicationId = phoneUseStandalone ? 'io.github.miaiplus.pc' : 'io.github.miaiplus'
         minSdk 33
         targetSdk 35
+        // Keep the installed fork's versionCode floor so existing users can update.
         versionCode 20
-        versionName '1.0.5'
+        versionName '1.0.4'
+        if (phoneUseCommitVersion) {
+            def revision = providers.exec {
+                workingDir rootProject.projectDir
+                commandLine 'git', 'rev-parse', '--verify', 'HEAD'
+            }.standardOutput.asText.get().trim()
+            versionName revision.take(7)
+        }
         testInstrumentationRunner 'io.github.miaiplus.DeviceTestRunner'
     }
     compileOptions {

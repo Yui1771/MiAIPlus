@@ -1,6 +1,20 @@
 # 发布流程
 
-发布版本使用 `app/build.gradle` 的 `versionName` 与单调递增的 `versionCode`。tag 必须为 `v<versionName>`，且 tag 的提交已进入 `origin/main`。
+## Phone Use 分支
+
+普通构建的 `versionName` 跟随上游。为兼容本 fork 已安装的 APK，`versionCode` 保持至少 20，待上游超过后跟随上游。发布时从已提交的干净 Git 工作树构建，添加 `-PphoneUseCommitVersion=true`，Gradle 自动取 HEAD 的前 7 位作为版本名。
+
+```sh
+./gradlew -PphoneUseCommitVersion=true -PphoneUseStandalone=true :app:assembleDebug
+# 先保存共存 Debug APK，再构建普通版。
+./gradlew -PphoneUseCommitVersion=true :app:assembleRelease :app:assemblePreview
+```
+
+按下文执行验证与产物核验，构建检查也添加相同版本参数。推送功能分支及 `phone-use-<短哈希>` 标签，使用本 fork 的签名发布 `MiAIPlus-<短哈希>-release.apk` 和共存包 `MiAIPlus-<短哈希>-debug.apk`。核对最新 Release 的两个附件及 SHA-256 后移除上一条 Release，保留历史标签。
+
+## 上游版本发布
+
+上游版本使用 `app/build.gradle` 的 `versionName` 与单调递增的 `versionCode`。tag 必须为 `v<versionName>`，且 tag 的提交已进入 `origin/main`。
 
 ## 验证与提交
 
@@ -14,11 +28,11 @@
    ```
 
 3. 按实际授权和变更范围执行设备验收，区分确定性 fixture 与真实模型结果。版本元数据重建不等于重跑整套实机任务。
-4. 提交已审阅改动，普通快进推送 `main`，创建并推送匹配版本的 tag；不重写旧版本 tag。
+4. 上游发版时，提交已审阅改动，普通快进推送 `main`，创建并推送匹配版本的 tag；不重写旧版本 tag。
 
 ## 产物与源码边界
 
-`scripts/package_release.py` 读取执行目录所在项目的文件系统。它的递归目录可能包含未提交或被忽略的文件，因此本地发版应先用 `git archive` 将最终提交导出到新的忽略目录，再把该提交对应构建的 Release／Preview APK 复制到导出目录的相同构建路径，最后从导出目录执行打包脚本。不要为了打包恢复、清理或提交其他人的工作树。
+`scripts/package_release.py` 从 APK 旁的 `output-metadata.json` 读取实际构建版本。为避免打包未提交或被忽略的文件，本地发版应先用 `git archive` 将最终提交导出到新的忽略目录，再把该提交对应构建的 Release／Preview APK 及各自的元数据复制到导出目录的相同构建路径，最后从导出目录执行打包脚本。
 
 宣传素材 `docs/promo/` 已被 Git 忽略，打包脚本也显式排除该目录。
 
