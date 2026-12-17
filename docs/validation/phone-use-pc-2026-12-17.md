@@ -1,8 +1,19 @@
 # 电脑端 Phone Use 验证
 
-2026-12-17 UTC，基于 `e763a9c` 的开发工作树。手机为 Xiaomi 23054RA19C，Android 15 / API 35。使用 [MiAIPlus 共存 Debug](../../tools/phone-use-mcp/README.md)，电脑通过官方 MCP 客户端和 Python 设备层发出确定性指令，未调用真实模型。
+2026-12-17 UTC，Xiaomi 23054RA19C，Android 15 / API 35。电脑通过官方 MCP 客户端和 Python 设备层发出确定性指令，未调用真实模型。[电脑控屏指南](../../tools/phone-use-mcp/README.md)
 
-## 实机
+## v2 配对与非调试构建
+
+基于 `29beb80` 的开发工作树，使用优化的共存 Preview（`io.github.miaiplus.pc`，开发签名）。检查 APK 清单及安装状态，确认未启用调试。以下摘要用 APK SHA-256 前 16 位区分构建。
+
+- `1e6a4efb56e1bbf4` 上验证未配对拒绝、两端核对码和电脑指纹一致、手机拒绝后仍无法连接，以及确认后的加密通信。MCP 协商 `2025-11-25`、列出 6 个工具，读取节点与 JPEG，返回首页、按文字点击、等待目标、结束任务均通过。另一个客户端申请前后台都收到 `busy`，任务执行时新的配对请求收到 `pairing_busy`。
+- 任务中覆盖安装 `f202b883a36284a6` 后，旧会话返回 `session_lost`，服务在打开首页前按原期限恢复。使用已有配对创建新任务成功。用同一台电脑的两个独立临时身份验证逐个解除配对。移除空闲身份后它再次连接返回 `pairing_required`，另一身份的任务仍可观察并结束。移除正在控屏的身份后旧会话失效。测试完成后已清除两份测试配对和临时权限。
+- 普通 Debug、Release、Preview 和 Debug AndroidTest 构建成功，Debug／Release Lint 分别为 0 错误、55／45 条警告。普通签名 Release（`5484199edc5bfa33`）已核对包名、签名、对齐、模块注册、电脑服务与调试组件隔离。该签名包的小爱注入、后台虚拟屏成功路径未在本轮实测。
+- 共存构建定向测试 101/101 通过。普通 Windows 单测 528/529，遗留缓存替换用例在 WSL2 单独执行通过，详见下文。Windows 和 WSL2 的电脑端模拟回归各通过 28/28 项。Android 13 的安全窗口元数据检查仍限模拟与转储验证。
+
+## v1 共存 Debug 实机
+
+以下为基于 `e763a9c` 的旧协议验证，对应 `phone-use-v1.0.4` 发布前的开发构建。
 
 跨应用与安全窗口测试使用 SHA-256 前缀 `bbd7491a7acd952e`。停止任务按编号取消、设备忙碌状态和握手校验收紧后，使用 `49d9eeeee89c6614` 复测连接、首页导航、两个客户端争用、正常结束和任务中撤销授权。
 
@@ -13,7 +24,7 @@
 - 两个应用的 `FLAG_SECURE` 测试页均中止会话，未交付受保护的观察。敏感点击触发手机通知，取消后点击计数仍为零。等待中断、关闭授权均释放任务，撤销后旧会话返回 `session_lost`，状态查询返回 `bridge_disabled`。手动允许路径由 Robolectric 覆盖。
 - 同签名覆盖安装恢复原期限内的授权，旧会话失效，新任务可启动。撤销后覆盖安装不会恢复服务。测试结束后保留共存版，关闭电脑授权，撤回临时无障碍和通知权限，移除独立测试应用，核对套接字和 ADB 转发已清除。
 
-## 构建与回归
+## v1 构建与回归
 
 - `python tools/phone-use-mcp/test_server.py -v` 在 Windows（Python 3.14、MCP SDK 1.28.1）和 WSL2 Linux（Python 3.13、MCP SDK 1.30.0）各通过 22/22 项。使用真实 stdio 和模拟设备，覆盖协议协商、握手、取消、选择设备和错误恢复。另在 Linux 确认标准输入保持开启时，SIGINT 和 SIGTERM 可中止挂起请求并关闭设备层。
 - 最终共存 Debug 定向单测 81/81，覆盖电脑控屏、观察、Provider 及设置页状态，构建及 Lint 通过。常规 Debug、Release、Preview、Debug AndroidTest 均构建成功，Debug 和 Release Lint 分别为 0 错误、54 和 40 条警告。检查 APK 清单、DEX 和模块元数据，共存包未注册 Xposed 模块，Release 和 Preview 不含电脑桥接服务。

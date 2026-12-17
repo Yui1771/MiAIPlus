@@ -213,6 +213,24 @@ public class PcSessionTest {
         assertFalse(NativeSession.hasActiveSession());
     }
 
+    @Test public void displayPreferenceOnlyAppliesWhenStartingWithoutAnExplicitDisplay() throws Exception {
+        assertEquals("foreground", PcSession.defaultDisplay(context));
+        PcSession.setDefaultDisplay(context, true);
+        assertEquals("background", send(new JSONObject().put("op", "status")).getString("default_display"));
+        JSONObject first = send(start());
+        assertEquals("foreground", first.getString("display"));
+        send(step("finish", first));
+        drainCleanup();
+        pc = new PcSession(context, authorized::get);
+        Display.open = true;
+        JSONObject automatic = start();
+        automatic.remove("display");
+        JSONObject second = send(automatic);
+        assertEquals("background", second.getString("display"));
+        PcSession.setDefaultDisplay(context, false);
+        assertEquals("background", send(step("observe", second)).getString("display"));
+    }
+
     @Test public void lockingTheDeviceAfterStartingAVirtualSessionStopsFurtherObservation() throws Exception {
         Display.open = true;
         Display.closed = false;

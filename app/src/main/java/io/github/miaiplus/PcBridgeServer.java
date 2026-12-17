@@ -7,10 +7,11 @@ import android.net.LocalSocket;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
+import android.system.StructPollfd;
 import java.io.Closeable;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.KeyPair;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -21,14 +22,13 @@ import java.util.function.BooleanSupplier;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Debug only. ADB forwards a local stream; the app never listens on a network interface. */
+/** ADB forwards a local stream; the app never listens on a network interface. */
 final class PcBridgeServer implements AutoCloseable {
     private static final String SOCKET = BuildConfig.APPLICATION_ID + ".phone_use";
-    private static final String KEY_FILE = "pc-phone-use.key";
     private static final int MAX_CLIENTS = 4;
     private final Context context;
     private final BooleanSupplier authorized;
-    private final byte[] key = PcWire.randomBytes();
+    private KeyPair identity;
     private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private volatile LocalServerSocket listener;
@@ -38,18 +38,12 @@ final class PcBridgeServer implements AutoCloseable {
         this.authorized = authorized;
     }
 
-    synchronized void start() throws IOException {
+    synchronized void start() throws IOException, GeneralSecurityException {
+        identity = PcIdentity.load();
+        PcPairing.INSTANCE.load(context);
+        if (!authorized.getAsBoolean()) return;
         listener = new LocalServerSocket(SOCKET);
-        try {
-            // A paired ADB host can obtain this temporary grant with run-as on a debuggable APK.
-            try (var stream = context.openFileOutput(KEY_FILE, Context.MODE_PRIVATE)) {
-                stream.write(PcWire.hex(key).getBytes(StandardCharsets.US_ASCII));
-            }
-            workers.execute(this::accept);
-        } catch (IOException | RuntimeException failure) {
-            close();
-            throw failure;
-        }
+        workers.execute(this::accept);
     }
 
     boolean running() { return listener != null; }
@@ -97,7 +91,6 @@ final class PcBridgeServer implements AutoCloseable {
         LocalServerSocket server = listener;
         if (server == null) return;
         listener = null;
-        context.deleteFile(KEY_FILE);
         // Wake a blocked accept before releasing the abstract name for the next grant.
         shutdown(server.getFileDescriptor());
         closeQuietly(server);
@@ -116,12 +109,28 @@ final class PcBridgeServer implements AutoCloseable {
 
     private final class Connection implements AutoCloseable {
         private final LocalSocket socket;
-        private final PcSession session = new PcSession(context, () -> listener != null && authorized.getAsBoolean());
+        private final PcSession session = new PcSession(context, this::available);
+        private final Runnable disconnect = this::close;
         private final AtomicBoolean closed = new AtomicBoolean();
         private volatile boolean authenticated;
         private boolean processing;
 
         Connection(LocalSocket socket) { this.socket = socket; }
+
+        private boolean available() {
+            return !closed.get() && listener != null && authorized.getAsBoolean();
+        }
+
+        // The new peer waits silently for the phone's proof. Retire a prompt on EOF or early data.
+        private boolean waitingForProof() {
+            if (!available()) return false;
+            StructPollfd poll = new StructPollfd();
+            poll.fd = socket.getFileDescriptor();
+            poll.events = (short) OsConstants.POLLIN;
+            try {
+                return poll.fd != null && Os.poll(new StructPollfd[]{poll}, 0) == 0;
+            } catch (ErrnoException ignored) { return false; }
+        }
 
         void read() {
             try {
@@ -130,21 +139,26 @@ final class PcBridgeServer implements AutoCloseable {
                 if (peer == null || (peer.getUid() != 2000 && peer.getUid() != 0) || !authorized.getAsBoolean()) return;
                 socket.setSoTimeout(5000);
                 PcWire wire = new PcWire(socket.getInputStream(), socket.getOutputStream());
-                wire.authenticate(key, android.os.Build.VERSION.SDK_INT);
+                String fingerprint = wire.authenticate(identity, android.os.Build.VERSION.SDK_INT,
+                    (id, code, pair) -> PcPairing.authorize(context, id, code, pair, this::waitingForProof, disconnect));
+                if (fingerprint.isEmpty() || !available()) return;
                 authenticated = true;
                 socket.setSoTimeout((int) RunState.STEP_BUDGET_MS + 10_000);
                 while (!closed.get()) {
                     JSONObject request = wire.read();
                     synchronized (this) {
                         // Each socket is strictly sequential. Keep reading during execution so EOF stops the task.
-                        if (processing || !authorized.getAsBoolean()) return;
+                        if (processing || !available()) return;
                         processing = true;
                     }
                     workers.execute(() -> respond(wire, request));
                 }
             } catch (IOException | GeneralSecurityException | JSONException | RejectedExecutionException disconnected) {
                 // Invalid authentication, a broken stream and shutdown all retire only this connection.
-            } finally { close(); }
+            } finally {
+                close();
+                PcPairing.detach(disconnect);
+            }
         }
 
         private void respond(PcWire wire, JSONObject request) {

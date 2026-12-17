@@ -11,11 +11,11 @@ android {
     compileSdkMinor 2
     buildToolsVersion '37.0.0'
     defaultConfig {
-        applicationId 'io.github.miaiplus'
+        applicationId = phoneUseStandalone ? 'io.github.miaiplus.pc' : 'io.github.miaiplus'
         minSdk 33
         targetSdk 35
-        versionCode 19
-        versionName '1.0.4'
+        versionCode 20
+        versionName '1.0.5'
         testInstrumentationRunner 'io.github.miaiplus.DeviceTestRunner'
     }
     compileOptions {
@@ -23,9 +23,6 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
     buildTypes {
-        debug {
-            if (phoneUseStandalone) applicationIdSuffix '.pc'
-        }
         release {
             minifyEnabled true
             shrinkResources true
@@ -55,7 +52,7 @@ android {
 }
 // A side-by-side development install must not register a second XiaoAI module.
 if (phoneUseStandalone) {
-    androidComponents.onVariants(androidComponents.selector().withBuildType('debug')) { variant ->
+    androidComponents.onVariants(androidComponents.selector().all()) { variant ->
         variant.packaging.resources.excludes.add('META-INF/xposed/**')
     }
 }

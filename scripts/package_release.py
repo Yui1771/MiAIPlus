@@ -19,6 +19,7 @@ files = ['.gitignore', 'AGENTS.md', 'README.md', 'LICENSE', 'NOTICE', 'settings.
 files.extend(f'tools/phone-use-mcp/{name}' for name in (
     'README.md', 'requirements.txt', 'server.py', 'test_server.py',
     'miaiplus_phone_use/__init__.py', 'miaiplus_phone_use/transport.py',
+    'miaiplus_phone_use/identity.py', 'miaiplus_phone_use/wire.py',
 ))
 for folder in ['app/src', 'gradle/wrapper', 'docs', 'scripts', 'third_party']:
     files.extend(str(p.relative_to(root)) for p in (root / folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc' and not p.is_relative_to(root / 'docs/promo'))
@@ -27,7 +28,7 @@ with zipfile.ZipFile(dist / f'MiAIPlus-{version}-source.zip', 'w', zipfile.ZIP_D
         archive.write(root / name, f'MiAIPlus-{version}/{name}')
 checks = []
 for artifact in sorted(dist.iterdir()):
-    if artifact.name == 'SHA256SUMS.txt' or artifact.suffix == '.idsig':
+    if not artifact.is_file() or artifact.name == 'SHA256SUMS.txt' or artifact.suffix == '.idsig':
         continue
     checks.append(f'{hashlib.sha256(artifact.read_bytes()).hexdigest()}  {artifact.name}')
 (dist / 'SHA256SUMS.txt').write_text('\n'.join(checks) + '\n')

@@ -8,13 +8,6 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 
-class PcBridgeApplication : ModuleApplication() {
-    override fun onCreate() {
-        super.onCreate()
-        PcBridgeUpdateReceiver.onProcessStarted(this)
-    }
-}
-
 /** Some ROMs restart accessibility or the settings activity without delivering MY_PACKAGE_REPLACED. */
 class PcBridgeUpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -25,7 +18,7 @@ class PcBridgeUpdateReceiver : BroadcastReceiver() {
     internal companion object : Application.ActivityLifecycleCallbacks {
         private var pendingUntil = 0L
 
-        fun onProcessStarted(app: Application) {
+        @JvmStatic fun onProcessStarted(app: Application) {
             pendingUntil = PcBridgeGrant(app).claimUpdate()
             if (pendingUntil == 0L) return
             app.registerActivityLifecycleCallbacks(this)

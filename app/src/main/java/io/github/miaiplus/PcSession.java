@@ -26,6 +26,14 @@ final class PcSession implements NativeSession.Controller, AutoCloseable {
         this.authorized = authorized;
     }
 
+    static String defaultDisplay(Context context) {
+        return Config.prefs(context).getBoolean("pc_background_display", false) ? "background" : "foreground";
+    }
+
+    static void setDefaultDisplay(Context context, boolean background) {
+        Config.prefs(context).edit().putBoolean("pc_background_display", background).apply();
+    }
+
     @Override public void attach(String id) {
         task = id;
         checkConnected();
@@ -87,7 +95,7 @@ final class PcSession implements NativeSession.Controller, AutoCloseable {
             if (op.equals("start")) {
                 if (session != null) return failure(id, "busy", "此连接已有控屏会话");
                 includeApps = request.optBoolean("include_apps");
-                tool = request.optString("display", "foreground").equals("background")
+                tool = request.optString("display", defaultDisplay(context)).equals("background")
                     ? PhoneUseRouting.BACKGROUND_TOOL : PhoneUseRouting.FOREGROUND_TOOL;
             } else if (session == null || !session.equals(request.getString("session")) || taskId().isEmpty()) {
                 return failure(id, "session_lost", "请使用建立此会话的连接");
@@ -160,11 +168,12 @@ final class PcSession implements NativeSession.Controller, AutoCloseable {
     private JSONObject status() throws JSONException {
         Config config = new Config(Config.prefs(context));
         PluginSettings.Snapshot settings = PluginSettings.load(context);
-        return new JSONObject().put("version", 1).put("enabled", config.enabled && !EtaAgent.controlsScreen(config))
+        return new JSONObject().put("version", 2).put("enabled", config.enabled && !EtaAgent.controlsScreen(config))
             .put("accessibility", ScreenService.isHealthy()).put("max_steps", config.maxSteps)
+            .put("default_display", defaultDisplay(context))
             .put("foreground", settings.find(PluginSettings.FOREGROUND_ID).enabled())
             .put("background", settings.find(PluginSettings.BACKGROUND_ID).enabled())
-            .put("busy", BridgeProvider.localBusy());
+            .put("busy", BridgeProvider.localBusy() || PcPairing.isPending());
     }
 
     private static JSONObject success(String id, JSONObject result) throws JSONException {

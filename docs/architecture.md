@@ -20,7 +20,7 @@ flowchart TD
   I --> D
   P --> A[可选独立外部 phone use / AutoGLM 循环]
   A <--> E
-  PC[电脑 Agent / Python 脚本] <-->|ADB 转发| B[Debug 电脑控屏服务]
+  PC[电脑 Agent / Python 脚本] <-->|ADB 转发| B[电脑控屏服务]
   B <--> S[NativeSession 单步执行与观察]
   S <--> E
 ```
@@ -77,9 +77,11 @@ Provider 在创建任务或收起界面前校验续调的会话、UID、期限�
 
 ## 电脑端 Phone Use
 
-电脑负责规划。MCP stdio 和 Python 共用一个设备客户端，按设备序列号建立 ADB 转发，连接成功即移除临时端口。Debug 的 `PcBridgeService` 在手机侧授权期间持有本地套接字。服务检查 ADB 对端 UID，双方用 Debug 应用私有的临时密钥、两端随机数和系统 API 级别完成 HMAC-SHA256 双向认证。授权限本次开机和原到期时间，覆盖安装只能恢复授权，旧连接与任务失效。
+MCP stdio 和 Python 共用一个设备客户端，按设备序列号建立 ADB 转发，连接后即移除临时端口。`PcBridgeService` 仅在手机授权期间监听本地套接字，校验 ADB 对端 UID。普通包和共存包各自保存配对关系。开关限本次开机和原到期时间，同签名覆盖安装只能恢复有效的同协议授权，旧连接与任务失效。
 
-`PcSession` 通过进程内入口使用 `BridgeProvider` 的任务调度和 `NativeSession` 的动作校验。每个会话绑定连接、工具与执行屏幕，电脑只接收结构化观察和可选 JPEG。`wait_for` 在手机上轮询观察，每帧重新分配目标引用。敏感操作使用手机通知逐次确认，断线、撤销或任务超时取消在途工作。后台应用冲突直接停止。协议参数和调试包安装步骤见[电脑控屏](../tools/phone-use-mcp/README.md)。
+v2 首次配对在两端显示同一个握手摘要，手机确认后记住电脑公钥的 SHA-256 指纹，电脑按序列号和包名保存手机公钥。配对连接不能执行动作，等待确认时阻止新任务。解除配对会断开该身份的所有连接。手机使用 AndroidKeyStore 的 P-256 身份密钥。双方用 ECDSA 签署包含包名、系统 API 级别、操作、双方身份、随机数和临时公钥的握手记录，以临时 ECDH 和 HKDF-SHA256 派生两个方向的密钥。后续 JSON 帧由 AES-256-GCM 保护，每个方向独立递增计数。Release、Preview 和 Debug 使用同一协议。
+
+`PcSession` 通过进程内入口使用 `BridgeProvider` 的任务调度和 `NativeSession` 的动作校验。每个会话绑定连接、工具与执行屏幕，电脑只接收结构化观察和可选 JPEG。`wait_for` 在手机上轮询观察，每帧重新分配目标引用。敏感操作使用手机通知逐次确认，断线、撤销或任务超时取消在途工作。后台应用冲突直接停止。协议参数和配对步骤见[电脑控屏](../tools/phone-use-mcp/README.md)。
 
 ## 原聊天入口的外部模型推理档位
 

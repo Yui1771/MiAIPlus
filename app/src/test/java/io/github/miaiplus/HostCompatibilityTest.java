@@ -115,7 +115,7 @@ public class HostCompatibilityTest {
         assertEquals(BuildConfig.APPLICATION_ID, bridge.packageName);
         assertEquals("io.github.miaiplus.BridgeProvider", bridge.name);
         assertTrue(bridge.exported);
-        assertEquals(bridge.name, packages.resolveContentProvider("io.github.miaiplus.bridge", 0).name);
+        assertEquals(bridgeAuthority, bridge.authority);
 
         String fileAuthority = BuildConfig.APPLICATION_ID + ".log-files";
         ProviderInfo files = packages.resolveContentProvider(fileAuthority, PackageManager.GET_META_DATA);
@@ -124,7 +124,11 @@ public class HostCompatibilityTest {
         assertFalse(files.exported);
         assertTrue(files.grantUriPermissions);
         assertTrue(files.metaData.getInt("android.support.FILE_PROVIDER_PATHS") != 0);
-        assertEquals(files.name, packages.resolveContentProvider("io.github.miaiplus.log-files", 0).name);
+        assertEquals(fileAuthority, files.authority);
+        if (BuildConfig.APPLICATION_ID.endsWith(".pc")) {
+            assertNull(packages.resolveContentProvider("io.github.miaiplus.bridge", 0));
+            assertNull(packages.resolveContentProvider("io.github.miaiplus.log-files", 0));
+        }
     }
 
     @Test public void manifestComponentsKeepLoadableNamespaceClassNames() throws Exception {

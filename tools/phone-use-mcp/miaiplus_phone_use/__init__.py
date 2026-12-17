@@ -73,7 +73,7 @@ class Device:
 
     async def connect(self, wait: bool):
         # Only retry connection setup, before sending any command. An APK update
-        # can temporarily remove both the socket and the old authorization key.
+        # can temporarily remove the socket while the app restarts.
         deadline = time.monotonic() + (RECONNECT_SECONDS if wait else 0)
         while True:
             try:
@@ -84,7 +84,7 @@ class Device:
                     raise
                 failure = error
             except (OSError, asyncio.TimeoutError):
-                failure = PhoneError("unavailable", "手机端连接失败，请检查 MiAIPlus Debug 的 PC 控屏状态。")
+                failure = PhoneError("unavailable", "手机端连接失败，请检查 MiAIPlus 的电脑控屏状态。")
             if time.monotonic() >= deadline:
                 raise failure
             await asyncio.sleep(0.5)
@@ -97,7 +97,9 @@ class Device:
         if type(observation) is not int or observation <= self.observation_id:
             raise ValueError("outdated observation")
         if op == "start":
-            self.display = arguments.get("display", "foreground")
+            self.display = arguments.get("display", result.get("display"))
+            if self.display not in ("foreground", "background"):
+                raise ValueError("unknown display")
             if self.output_root:
                 self.output = Artifacts(self.output_root)
         if result.get("display") != self.display:
@@ -150,7 +152,6 @@ class Device:
                     await self.check_display(display_id)
                 self.accept_observation(op, arguments, result)
                 if arguments.get("include_apps") is not True:
-                    # Earlier Debug builds always returned their launcher inventory.
                     result.pop("available_apps", None)
                 keep = True
             if self.output:
@@ -168,7 +169,7 @@ class Device:
             if self.output:
                 self.output.save(op, {"error": error.code}, None)
             raise
-        except (OSError, ValueError, RecursionError, asyncio.TimeoutError) as error:
+        except (OSError, ValueError, RecursionError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
             code = "timeout" if isinstance(error, asyncio.TimeoutError) else "session_lost"
             if self.output:
                 self.output.save(op, {"error": code}, None)
@@ -180,7 +181,7 @@ class Device:
 
 
 class PhoneUse:
-    """Async standard-library client. Use as a context manager to close all owned sessions."""
+    """Async Python client. Use as a context manager to close all owned sessions."""
 
     def __init__(self, *, adb: str = "adb", serial: str | None = None, standalone: bool = False,
                  timeout: float = 150, artifacts: Path | str | None = None):

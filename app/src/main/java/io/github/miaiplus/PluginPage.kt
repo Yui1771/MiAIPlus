@@ -41,9 +41,10 @@ internal fun PluginPage(state: PluginState, phoneUseEnabled: Boolean, nativePlan
             }
             ArrowPreference(title = "控屏配置", summary = when {
                 !phoneUseEnabled -> "未开启"
-                !nativePlanner -> "请选择小爱当前模型"
+                !isStandalonePcBuild && !nativePlanner -> "请选择小爱当前模型"
                 else -> null
             }, onClick = { nav.open(Route.Control) })
+            PcBridgeEntry()
         }
         Spacer(Modifier.height(12.dp))
         TermuxGroup(state) { nav.open(Route.Termux) }

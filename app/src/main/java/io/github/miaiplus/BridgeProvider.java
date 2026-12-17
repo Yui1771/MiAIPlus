@@ -461,6 +461,7 @@ public final class BridgeProvider extends ContentProvider {
         if (!mode.equals("screen") && !mode.equals("chat")) return rejected(b, "unknown_mode", mode, query, "未知模式");
         boolean continuation = mode.equals("screen") && nativePlanner && query != null && query.startsWith("MIAIPLUS:");
         synchronized (JOBS) {
+            if (PcPairing.isPending()) return rejected(b, "run_active", mode, query, "正在确认电脑配对，请稍后重试");
             if (backgroundProbeRunning) return rejected(b, "display_probe_running", mode, query, "后台显示检测进行中，请等待检测结束");
             if (active != null) return rejected(b, "run_active", mode, query, "已有任务执行中，请先停止");
             if (!continuation && NativeSession.hasActiveSession())
@@ -568,7 +569,7 @@ public final class BridgeProvider extends ContentProvider {
                 // Preparing tasks and chat runs also reserve active before their worker starts.
                 // Read display ownership before NativeSession's closing flag: close publishes closing before
                 // withdrawing the display, so the two reads cannot both miss an in-progress helper teardown.
-                if (backgroundProbeRunning || active != null || BackgroundDisplay.active() != null
+                if (PcPairing.isPending() || backgroundProbeRunning || active != null || BackgroundDisplay.active() != null
                     || NativeSession.hasPendingOperation()) {
                     b.putString("error", "已有任务或后台显示检测进行中，请先停止或等待结束");
                     return b;

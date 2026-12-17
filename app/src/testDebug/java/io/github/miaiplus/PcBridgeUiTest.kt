@@ -1,13 +1,19 @@
 package io.github.miaiplus
 
+import android.Manifest
 import android.app.Application
 import android.graphics.Bitmap
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,6 +23,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "zh-rCN-w393dp-h873dp-xxhdpi")
@@ -25,10 +33,17 @@ class PcBridgeEntryTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
     private val standalone = BuildConfig.APPLICATION_ID.endsWith(".pc")
 
-    @Test fun statusPageOpensThePrivateDebugActivity() {
+    @Test fun statusPageOpensThePrivateActivity() {
         compose.onNodeWithText("运行状态").performScrollTo().performClick()
         val entry = compose.onNodeWithText("电脑控屏").performScrollTo().assertIsDisplayed()
         compose.onRoot().preview("pc-entry")
+        assertOpensBridge(entry)
+    }
+
+    @Test fun pluginPageAlsoOpensComputerControl() {
+        compose.onNodeWithTag("tab-Plugins").performClick()
+        val entry = compose.onNodeWithText("电脑控屏").assertIsDisplayed()
+        compose.onRoot().preview("pc-plugin")
         assertOpensBridge(entry)
     }
 
@@ -93,12 +108,96 @@ class PcBridgeEntryTest {
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PcBridgeUiTest {
     @get:Rule val compose = createAndroidComposeRule<PcBridgeActivity>()
+    private val first = "0123456789abcdef".repeat(4)
+    private val second = "fedcba9876543210".repeat(4)
+
+    @After fun forgetTestComputers() {
+        val app = RuntimeEnvironment.getApplication()
+        PcPairing.pending.value?.let { PcPairing.respond(app, it, false) }
+        PcPairing.revoke(app, first)
+        PcPairing.revoke(app, second)
+    }
+
+    private fun request(fingerprint: String, code: String): FutureTask<String> {
+        val app = compose.activity.application
+        // Robolectric does not grant this normal manifest permission automatically.
+        shadowOf(app).grantPermissions(Manifest.permission.HIDE_OVERLAY_WINDOWS)
+        val reply = FutureTask { PcPairing.authorize(app, fingerprint, code, true, { true }, {}) }
+        Thread(reply, "pc-pair-ui-test").apply { isDaemon = true; start() }
+        compose.waitUntil(5000) { PcPairing.pending.value?.fingerprint == fingerprint }
+        compose.onNodeWithText(code).assertIsDisplayed()
+        assertTrue(shadowOf(compose.activity.window).getFlag(WindowManager.LayoutParams.FLAG_SECURE))
+        return reply
+    }
+
+    @Test fun pairingRequiresPhoneConfirmationAndRevocationTargetsOneComputerWhileOff() {
+        assertFalse(PcBridgeService.status.value.enabled)
+        assertFalse(shadowOf(compose.activity.window).getFlag(WindowManager.LayoutParams.FLAG_SECURE))
+        for ((fingerprint, code) in listOf(first to "A1B2 C3D4 E5F6", second to "9ABC 1234 5678")) {
+            val reply = request(fingerprint, code)
+            compose.onRoot().preview("pc-pair")
+            compose.onNodeWithText("一致，允许配对").performClick()
+            compose.waitUntil(5000) { reply.isDone }
+            assertEquals("", reply.get(1, TimeUnit.SECONDS))
+            compose.onNodeWithText(code).assertDoesNotExist()
+            assertFalse(shadowOf(compose.activity.window).getFlag(WindowManager.LayoutParams.FLAG_SECURE))
+        }
+        compose.activityRule.scenario.recreate()
+        compose.onNodeWithText(PcPairing.display(second)).performScrollTo().assertIsDisplayed()
+        compose.onRoot().preview("pc-paired")
+        compose.onNodeWithText(PcPairing.display(first)).performScrollTo().performClick()
+        compose.onNodeWithText("解除配对？").assertIsDisplayed()
+        compose.onNode(isRoot() and hasAnyDescendant(hasText("解除"))).preview("pc-revoke")
+        compose.onNodeWithText("解除").performClick()
+        compose.waitUntil(5000) { PcPairing.paired.value == listOf(second) }
+        compose.onNodeWithText(PcPairing.display(first)).assertDoesNotExist()
+        compose.onNodeWithText(PcPairing.display(second)).assertExists()
+        assertFalse(PcBridgeService.status.value.enabled)
+    }
+
+    @Test fun coveredTouchesAndBackCannotApprovePairing() {
+        val reply = request(first, "1234 ABCD 2345")
+        val center = compose.onNodeWithText("一致，允许配对").fetchSemanticsNode().boundsInRoot.center
+        compose.runOnIdle {
+            val pointer = MotionEvent.PointerProperties().apply { toolType = MotionEvent.TOOL_TYPE_FINGER; id = 0 }
+            val position = MotionEvent.PointerCoords().apply { x = center.x; y = center.y }
+            for (flags in listOf(MotionEvent.FLAG_WINDOW_IS_OBSCURED, MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)) {
+                for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                    val event = MotionEvent.obtain(100, 101, action, 1, arrayOf(pointer), arrayOf(position),
+                        0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, flags)
+                    try { assertTrue(compose.activity.dispatchTouchEvent(event)) } finally { event.recycle() }
+                }
+            }
+        }
+        compose.runOnIdle { assertFalse(reply.isDone) }
+        compose.onNodeWithContentDescription("返回").performClick()
+        assertEquals("pairing_denied", reply.get(5, TimeUnit.SECONDS))
+        assertFalse(PcPairing.paired.value.contains(first))
+    }
+
+    @Test fun defaultDisplaySurvivesRecreationAndIsIndependentOfXiaoAi() {
+        val original = PcSession.defaultDisplay(compose.activity)
+        val xiaoAi = io.github.miaiplus.Config(compose.activity).backgroundDisplay
+        try {
+            compose.onNodeWithText("默认执行屏幕").performClick()
+            val next = if (original == "foreground") "后台虚拟屏" else "主屏"
+            compose.onNodeWithText(next).performClick()
+            compose.activityRule.scenario.recreate()
+            compose.onNodeWithText(next).assertIsDisplayed()
+            assertEquals(xiaoAi, io.github.miaiplus.Config(compose.activity).backgroundDisplay)
+            compose.onRoot().preview("pc-default-screen")
+        } finally {
+            PcSession.setDefaultDisplay(compose.activity, original == "background")
+        }
+    }
 
     @Test fun openingAndCancellingDoesNotAuthorizeControl() {
         compose.onNodeWithText("允许电脑控屏").assertIsDisplayed()
-        compose.onNodeWithText("通知").assertIsDisplayed()
+        val options = if (BuildConfig.APPLICATION_ID.endsWith(".pc")) " --standalone" else ""
+        compose.onNodeWithText("python server.py --pair$options").assertIsDisplayed()
         compose.onRoot().preview("pc-light")
-        compose.onNodeWithText("允许电脑控屏").performClick()
+        compose.onNodeWithText("通知").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("允许电脑控屏").performScrollTo().performClick()
         compose.onNodeWithText("允许电脑控屏？").assertIsDisplayed()
         compose.onNodeWithText("8 小时", substring = true).assertIsDisplayed()
         compose.onNode(isRoot() and hasAnyDescendant(hasText("允许"))).preview("pc-grant")
@@ -110,10 +209,14 @@ class PcBridgeUiTest {
 
     @Test @Config(qualifiers = "zh-rCN-w320dp-h720dp-night-xxhdpi")
     fun narrowScreenAndLargeTextKeepTheSwitchAndPermissionsReachable() {
+        val app = compose.activity.application
+        val original = PcSession.defaultDisplay(app)
         RuntimeEnvironment.setFontScale(1.5f)
         try {
+            PcSession.setDefaultDisplay(app, true)
             compose.activityRule.scenario.recreate()
             compose.onNodeWithText("允许电脑控屏").assertIsDisplayed()
+            compose.onNodeWithText("后台虚拟屏").assertIsDisplayed()
             compose.onRoot().preview("pc-dark-large")
             compose.onNodeWithText("无障碍服务").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("通知").performScrollTo().assertIsDisplayed()
@@ -121,7 +224,12 @@ class PcBridgeUiTest {
             compose.onNodeWithText("允许").assertIsDisplayed()
             compose.onNode(isRoot() and hasAnyDescendant(hasText("允许"))).preview("pc-grant-dark-large")
             compose.onNodeWithText("取消").performClick()
+            val reply = request(second, "B1C2 3D4E 5F60")
+            compose.onRoot().preview("pc-pair-dark-large")
+            compose.onNodeWithText("拒绝").performScrollTo().performClick()
+            assertEquals("pairing_denied", reply.get(5, TimeUnit.SECONDS))
         } finally {
+            PcSession.setDefaultDisplay(app, original == "background")
             RuntimeEnvironment.setFontScale(1f)
         }
     }

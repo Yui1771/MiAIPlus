@@ -19,14 +19,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
-/** A debug update can resume this grant on the same boot, without extending it or restoring a task. */
+/** An update can resume this grant on the same boot, without extending it or restoring a task. */
 internal class PcBridgeGrant(private val context: Context) {
     private val preferences = context.getSharedPreferences("pc_bridge", Context.MODE_PRIVATE)
     private val boot = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
 
     fun enable(): Long {
         val until = SystemClock.elapsedRealtime() + DURATION_MS
-        preferences.edit().putLong("until", until).putInt("boot", boot).putLong("installed", installation()).apply()
+        preferences.edit().putLong("until", until).putInt("boot", boot).putLong("installed", installation())
+            .putInt("protocol", 2).apply()
         return until
     }
 
@@ -47,6 +48,7 @@ internal class PcBridgeGrant(private val context: Context) {
 
     fun expiry(): Long {
         val saved = preferences.all
+        if (saved["protocol"] != 2) return 0
         val until = saved["until"] as? Long ?: return 0
         val remaining = until - SystemClock.elapsedRealtime()
         return if (boot >= 0 && saved["boot"] == boot && remaining in 1L..DURATION_MS) until else 0
@@ -137,6 +139,7 @@ class PcBridgeService : Service() {
     }
 
     private fun readStatus(bridge: PcBridgeServer, initial: PcBridgeStatus): PcBridgeStatus {
+        if (PcPairing.isPending()) return initial.copy(progress = "请在手机上核对配对码")
         val idle = initial.copy(connected = bridge.connected())
         val task = bridge.taskId().ifEmpty { return idle }
         val state = contentResolver.call(BridgeProvider.URI, "screen_state", task, null)
@@ -240,6 +243,9 @@ class PcBridgeService : Service() {
             }
             val notice = Notification.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentIntent(PendingIntent.getActivity(context, 0,
+                    Intent(context, PcBridgeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                    PendingIntent.FLAG_IMMUTABLE))
                 .setOngoing(true).setLocalOnly(true).setVisibility(Notification.VISIBILITY_SECRET)
                 .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             if (status.token != null && !status.confirmation.isNullOrBlank()) {
@@ -247,7 +253,7 @@ class PcBridgeService : Service() {
                     .setStyle(Notification.BigTextStyle().bigText(status.confirmation))
                     .addAction(button(ALLOW, "允许本次")).addAction(button(DENY, "拒绝并停止"))
             } else {
-                notice.setContentTitle("电脑控屏").setContentText(status.summary).setOnlyAlertOnce(true)
+                notice.setContentTitle("电脑控屏").setContentText(status.progress.ifEmpty { status.summary }).setOnlyAlertOnce(true)
                 if (status.task.isNotEmpty()) notice.addAction(button(CANCEL, "停止任务"))
             }
             // Android 14+ permits dismissing some ongoing notifications. Dismissal revokes access.

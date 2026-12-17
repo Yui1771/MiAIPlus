@@ -10,13 +10,13 @@ import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 
-internal val isStandalonePcBuild = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID.endsWith(".pc")
+internal val isStandalonePcBuild = BuildConfig.APPLICATION_ID.endsWith(".pc")
 
 @Composable
 internal fun PcBridgeEntry() {
     val context = LocalContext.current
-    ArrowPreference(title = "电脑控屏", summary = "通过 ADB 连接电脑上的 Agent", onClick = {
-        context.startActivity(Intent().setClassName(context, "io.github.miaiplus.PcBridgeActivity"))
+    ArrowPreference(title = "电脑控屏", summary = "配对电脑与管理访问权限", onClick = {
+        context.startActivity(Intent(context, PcBridgeActivity::class.java))
     })
 }
 
@@ -36,7 +36,7 @@ internal fun StatusPage(state: SettingsState, openSettings: (Boolean) -> Unit, n
     Section("测试") {
         ArrowPreference(title = "直接测试", summary = "用已保存的外部模型执行一次", onClick = { nav.open(Route.Test) })
         ArrowPreference(title = "虚拟屏", summary = "画布与能力检测", onClick = { nav.open(Route.Virtual) })
-        if (BuildConfig.DEBUG) PcBridgeEntry()
+        PcBridgeEntry()
     }
 }
 

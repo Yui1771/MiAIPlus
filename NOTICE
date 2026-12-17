@@ -26,5 +26,6 @@ MiAIPlus downloads and privately caches model capability metadata from models.de
 code is bundled in the APK. Upstream references and the license are in
 third_party/models-dev/.
 
-The optional desktop Phone Use MCP server uses the separately installed MCP
-Python SDK, jsonschema and AnyIO (MIT). See tools/phone-use-mcp/README.md.
+The optional desktop Phone Use client uses the separately installed cryptography
+package (Apache-2.0 OR BSD-3-Clause). The MCP server also uses the MCP Python
+SDK, jsonschema and AnyIO (MIT). See tools/phone-use-mcp/README.md.

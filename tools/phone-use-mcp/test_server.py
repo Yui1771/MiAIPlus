@@ -1,22 +1,65 @@
 """Exercise the real stdio process and Python client using synthetic ADB and loopback phones."""
+import json
+import sys
+from pathlib import Path
+
+
+def fake_adb(directory: Path, args: list[str]):
+    if args == ["devices"]:
+        print("List of devices attached")
+        print((directory / "devices").read_text())
+        return
+    assert args[0] == "-s" and args[1] in ("one", "two")
+    serial = args[1]
+    package = "io.github.miaiplus.pc" if (directory / "standalone").exists() else "io.github.miaiplus"
+    remote = f"localabstract:{package}.phone_use"
+    mapping = directory / f"{serial}.mapping"
+    port = (directory / serial).read_text()
+    if args[2:] == ["exec-out", "dumpsys", "window", "windows"]:
+        queue = directory / f"{serial}.windows"
+        frames = json.loads(queue.read_text())
+        print(frames.pop(0))
+        queue.write_text(json.dumps(frames))
+    elif args[2:] == ["forward", "tcp:0", remote]:
+        assert not mapping.exists()
+        mapping.write_text(f"{serial} tcp:{port} {remote}")
+        print(port)
+    elif args[2:] == ["forward", "--list"]:
+        print(mapping.read_text())
+    elif args[2:] == ["forward", "--remove", f"tcp:{port}"]:
+        assert mapping.read_text() == f"{serial} tcp:{port} {remote}"
+        mapping.unlink()
+    else:
+        raise AssertionError("unexpected ADB command")
+
+
+# The subprocess ADB stub runs with -S and needs no site packages.
+if __name__ == "__main__" and sys.argv[1:2] == ["adb"]:
+    fake_adb(Path(sys.argv[2]), sys.argv[3:])
+    sys.exit(0)
+
 import asyncio
 import base64
-import hmac
-import json
+import hashlib
 import os
 import secrets
 import subprocess
-import sys
 import tempfile
 import unittest
 import uuid
 from datetime import timedelta
 from importlib import import_module
-from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from miaiplus_phone_use import PhoneError, PhoneUse
-from miaiplus_phone_use.transport import Adb, Channel, MAX_REPLY, MAX_REQUEST, WindowBlocked, check_windows
+from miaiplus_phone_use.identity import IdentityStore
+from miaiplus_phone_use.transport import Adb, WindowBlocked, check_windows
+from miaiplus_phone_use.wire import Channel, MAX_REPLY, MAX_REQUEST
 
 
 ROOT = Path(__file__).resolve().parent
@@ -40,48 +83,92 @@ def window(index, display=0, *, secure=False, visible=True):
             f"    isVisible={str(visible).lower()}\n")
 
 
-def fake_adb(directory: Path, args: list[str]):
-    if args == ["devices"]:
-        print("List of devices attached")
-        print((directory / "devices").read_text())
-        return
-    assert args[0] == "-s" and args[1] in ("one", "two")
-    serial = args[1]
-    package = "io.github.miaiplus.pc" if (directory / "standalone").exists() else "io.github.miaiplus"
-    remote = f"localabstract:{package}.phone_use"
-    mapping = directory / f"{serial}.mapping"
-    port, key = (directory / serial).read_text().split()
-    if args[2:] == ["exec-out", "run-as", package, "cat", "files/pc-phone-use.key"]:
-        print(key)
-    elif args[2:] == ["exec-out", "dumpsys", "window", "windows"]:
-        queue = directory / f"{serial}.windows"
-        frames = json.loads(queue.read_text())
-        print(frames.pop(0))
-        queue.write_text(json.dumps(frames))
-    elif args[2:] == ["forward", "tcp:0", remote]:
-        assert not mapping.exists()
-        mapping.write_text(f"{serial} tcp:{port} {remote}")
-        print(port)
-    elif args[2:] == ["forward", "--list"]:
-        print(mapping.read_text())
-    elif args[2:] == ["forward", "--remove", f"tcp:{port}"]:
-        assert mapping.read_text() == f"{serial} tcp:{port} {remote}"
-        mapping.unlink()
-    else:
-        raise AssertionError("unexpected ADB command")
+def public_key(key):
+    return key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def display_digest(data):
+    digest = hashlib.sha256(data).hexdigest().upper()
+    return " ".join(digest[i:i + 4] for i in (0, 4, 8))
 
 
 class FakePhone:
     def __init__(self):
-        self.key = secrets.token_bytes(32)
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.pc = None
+        self.package = "io.github.miaiplus"
         self.sdk = 35
+        self.default_display = "foreground"
         self.display_id = 0
         self.calls = []
         self.nonces = set()
+        self.ephemerals = set()
         self.owner = None
         self.mode = "ready"
         self.waiting = asyncio.Event()
+        self.approval = asyncio.Event()
         self.closed = asyncio.Event()
+        self.pair_codes = []
+        self.failures = []
+
+    def challenge(self, ephemeral):
+        return {"v": 2, "sdk": self.sdk, "nonce": secrets.token_hex(32), "key": public_key(self.key).hex(),
+                "ephemeral": public_key(ephemeral).hex()}
+
+    async def handshake(self, reader, writer):
+        ephemeral = ec.generate_private_key(ec.SECP256R1())
+        challenge = self.challenge(ephemeral)
+        if self.mode == "missing_sdk":
+            del challenge["sdk"]
+        if self.mode == "altered_sdk":
+            challenge["sdk"] = 35
+        writer.write(json.dumps(challenge).encode() + b"\n")
+        line = await reader.readline()
+        if not line:
+            return
+        assert len(line) <= 4096
+        auth = json.loads(line)
+        assert auth.keys() == {"key", "ephemeral", "pair", "nonce", "proof"}
+        for field in ("key", "ephemeral", "nonce", "proof"):
+            assert bytes.fromhex(auth[field]).hex() == auth[field]
+        assert len(auth["nonce"]) == 64 and auth["nonce"] not in self.nonces
+        assert len(auth["ephemeral"]) == 182 and auth["ephemeral"] not in self.ephemerals
+        assert type(auth["pair"]) is bool
+        self.nonces.add(auth["nonce"])
+        self.ephemerals.add(auth["ephemeral"])
+        pc = bytes.fromhex(auth["key"])
+        assert len(pc) == 91
+        purpose = "pair" if auth["pair"] else "connect"
+        transcript = (f"miaiplus-v2:{self.package}:{challenge['sdk']}:{challenge['nonce']}:{auth['nonce']}:"
+                      f"{challenge['key']}:{auth['key']}:{challenge['ephemeral']}:{auth['ephemeral']}:{purpose}").encode()
+        signing_key = serialization.load_der_public_key(pc)
+        signing_key.verify(bytes.fromhex(auth["proof"]), b"pc:" + transcript, ec.ECDSA(hashes.SHA256()))
+        if auth["pair"]:
+            self.pair_codes.append(display_digest(b"code:" + transcript))
+            self.waiting.set()
+            if self.mode == "await_approval":
+                await self.approval.wait()
+        elif pc != self.pc:
+            writer.write(b'{"error":"pairing_required"}\n')
+            return
+        if self.mode in ("pairing_denied", "pairing_busy", "pairing_timeout", "device_locked", PRIVATE_INPUT):
+            writer.write(json.dumps({"error": self.mode}).encode() + b"\n")
+            return
+        if self.mode == "altered_sdk":
+            transcript = transcript.replace(b":35:", b":33:")
+        key = ephemeral if self.mode == "untrusted" else self.key
+        signature = key.sign(b"phone:" + transcript, ec.ECDSA(hashes.SHA256()))
+        writer.write(json.dumps({"proof": signature.hex()}).encode() + b"\n")
+        if auth["pair"]:
+            self.pc = pc
+            return
+        peer = serialization.load_der_public_key(bytes.fromhex(auth["ephemeral"]))
+        secret = ephemeral.exchange(ec.ECDH(), peer)
+
+        def cipher(direction):
+            return AESGCM(HKDF(hashes.SHA256(), 32, hashlib.sha256(transcript).digest(), direction).derive(secret))
+
+        return cipher(b"pc"), cipher(b"phone")
 
     async def handle(self, reader, writer):
         self.closed.clear()
@@ -92,35 +179,27 @@ class FakePhone:
                 return
             if self.mode in ("stalled_handshake", "oversize_handshake"):
                 if self.mode == "oversize_handshake":
-                    writer.write(b"x" * 512)  # No LF. Do not wait for the entire 12 MiB response limit.
+                    writer.write(b"x" * 4096)  # No LF. Do not wait for the entire 12 MiB response limit.
                 self.waiting.set()
                 assert await reader.read() == b""
                 return
-            nonce = secrets.token_hex(32)
-            challenge = {"v": 1, "nonce": nonce}
-            if self.mode != "missing_sdk":
-                challenge["sdk"] = 35 if self.mode == "altered_sdk" else self.sdk
-            writer.write(json.dumps(challenge).encode() + b"\n")
-            line = await reader.readline()
-            if not line:
+            keys = await self.handshake(reader, writer)
+            if keys is None:
                 return
-            auth = json.loads(line)
-            client_nonce = auth["nonce"]
-            assert len(bytes.fromhex(client_nonce)) == 32 and client_nonce not in self.nonces
-            self.nonces.add(client_nonce)
-
-            def proof(role, sdk):
-                transcript = f"{role}:{nonce}:{client_nonce}:{sdk}"
-                return hmac.digest(self.key, transcript.encode(), "sha256").hex()
-
-            assert hmac.compare_digest(auth["proof"], proof("pc", challenge["sdk"]))
-            response = "0" * 64 if self.mode == "untrusted" else proof("phone", self.sdk)
-            writer.write(json.dumps({"proof": response}).encode() + b"\n")
+            incoming, outgoing = keys
             display = "foreground"
             revision = 0
-            while line := await reader.readline():
-                request = json.loads(line)
-                assert "serial" not in request and len(line) <= 65536
+            counter = 0
+            while True:
+                size = int.from_bytes(await reader.readexactly(4), "big")
+                assert 16 < size <= 65536 + 16
+                ciphertext = await reader.readexactly(size)
+                assert PRIVATE_INPUT.encode() not in ciphertext
+                nonce = counter.to_bytes(12, "big")
+                payload = incoming.decrypt(nonce, ciphertext, None)
+                assert not payload.endswith(b"\n")
+                request = json.loads(payload)
+                assert "serial" not in request
                 self.calls.append(request)
                 op = request["op"]
                 reply = {"id": request["id"], "ok": True}
@@ -130,14 +209,18 @@ class FakePhone:
                     return
                 if self.mode == "disconnect":
                     return
-                if self.mode == "oversize":
-                    writer.write(b"x" * (MAX_REPLY + 1) + b"\n")
-                    await writer.drain()
+                if self.mode == "truncated":
+                    writer.write((100).to_bytes(4, "big") + b"short")
+                    return
+                if self.mode in ("oversize", "undersize"):
+                    length = MAX_REPLY + 17 if self.mode == "oversize" else 16
+                    writer.write(length.to_bytes(4, "big"))
+                    await reader.read()
                     return
                 if self.mode in ("stopped", "invalid_request"):
                     reply.update(ok=False, error=self.mode, message="fixture error")
                 elif op == "status":
-                    reply["result"] = {"version": 1, "enabled": True, "foreground": True,
+                    reply["result"] = {"version": 2, "enabled": True, "foreground": True, "default_display": self.default_display,
                                        "background": True, "busy": bool(self.owner), "accessibility": True, "max_steps": 30}
                 elif op == "start" and self.owner:
                     reply.update(ok=False, error="busy", message="fixture busy")
@@ -148,13 +231,13 @@ class FakePhone:
                 else:
                     if op == "start":
                         self.owner = session
-                        display = request.get("display", "foreground")
+                        display = request.get("display", self.default_display)
                     else:
                         assert request["session"] == self.owner == session
                     revision += 1
                     result = {"display": display, "display_id": self.display_id}
                     if self.mode == "changed_display":
-                        result["display"] = "background"
+                        result["display"] = "foreground" if display == "background" else "background"
                     reply["result"] = result
                     if request.get("mode") != "image":
                         result["nodes"] = [{"text": "插件", "target": f"target-{revision}"}]
@@ -171,10 +254,18 @@ class FakePhone:
                         result["wait_matched"] = True
                 if self.mode == "wrong_id":
                     reply["id"] = "stale"
-                writer.write(json.dumps(reply).encode() + b"\n")
+                if self.mode == "reused_nonce":
+                    nonce = bytes(12)
+                encrypted = outgoing.encrypt(nonce, json.dumps(reply).encode(), None)
+                if self.mode == "tampered":
+                    encrypted = bytes([encrypted[0] ^ 1]) + encrypted[1:]
+                writer.write(len(encrypted).to_bytes(4, "big") + encrypted)
                 await writer.drain()
-        except ConnectionError:
+                counter += 1
+        except (ConnectionError, asyncio.IncompleteReadError):
             pass
+        except Exception as error:
+            self.failures.append(error)
         finally:
             if self.owner == session:
                 self.owner = None
@@ -187,6 +278,10 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.config = {"LOCALAPPDATA": str(self.root), "XDG_CONFIG_HOME": str(self.root)}
+        environment = patch.dict(os.environ, self.config)
+        environment.start()
+        self.addCleanup(environment.stop)
         self.adb = self.root / ("fake adb.cmd" if os.name == "nt" else "fake adb")
         script = f'"{sys.executable}" -S -B "{Path(__file__).resolve()}" adb "{self.root}"'
         if os.name == "nt":
@@ -196,10 +291,17 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
             self.adb.chmod(0o700)
         self.one, self.two = FakePhone(), FakePhone()
         for serial, phone in [("one", self.one), ("two", self.two)]:
+            self.addCleanup(self.assertEqual, phone.failures, [])
+            store = IdentityStore(serial, phone.package)
+            self.assertTrue(store.key.is_relative_to(self.root))
+            signer = store.signer(create=True)
+            store.pin_phone(public_key(phone.key))
+            phone.pc = public_key(signer)
+            self.secret = signer.private_numbers().private_value.to_bytes(32, "big").hex()
             server = await asyncio.start_server(phone.handle, "127.0.0.1", 0)
             self.addCleanup(server.close)
             port = server.sockets[0].getsockname()[1]
-            (self.root / serial).write_text(f"{port} {phone.key.hex()}")
+            (self.root / serial).write_text(str(port))
         (self.root / "devices").write_text("one\tdevice\ntwo\tdevice\nthree\toffline")
 
     async def start_server(self, version="2025-11-25", *flags):
@@ -218,7 +320,7 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
             return
         self.process.stdin.close()
         _, errors = await asyncio.wait_for(self.process.communicate(), 25)
-        self.assertNotIn(self.one.key.hex().encode(), errors)
+        self.assertNotIn(self.secret.encode(), errors)
         self.assertNotIn(PRIVATE_INPUT.encode(), errors)
         self.assertEqual(self.process.returncode, 0, errors.decode(errors="replace"))
         self.assertFalse(list(self.root.glob("*.mapping")))
@@ -232,7 +334,7 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
 
     async def read(self):
         line = await asyncio.wait_for(self.process.stdout.readline(), 45)
-        self.assertNotIn(self.one.key.hex().encode(), line)
+        self.assertNotIn(self.secret.encode(), line)
         self.assertNotIn(PRIVATE_INPUT.encode(), line)
         return json.loads(line)
 
@@ -250,6 +352,162 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["isError"], "error" in result["structuredContent"])
         return result["structuredContent"], result["content"][1:]
 
+    async def test_user_identity_is_private_atomic_and_shared_between_agents(self):
+        directory = self.root / "first-use"
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(directory), "XDG_CONFIG_HOME": str(directory)}):
+            stores = [IdentityStore(f"phone-{i}", self.one.package) for i in range(8)]
+            self.assertIsNone(stores[0].signer(create=False))
+            signers = await asyncio.gather(*(asyncio.to_thread(store.signer, create=True) for store in stores))
+            self.assertEqual(len({public_key(key) for key in signers}), 1)
+            await asyncio.gather(*(asyncio.to_thread(store.pin_phone, public_key(self.one.key)) for store in stores))
+            key = stores[0].key
+            self.assertEqual(set(key.parent.iterdir()), {key, *(store.pin for store in stores)})
+            if os.name == "nt":
+                scalar = signers[0].private_numbers().private_value.to_bytes(32, "big")
+                self.assertNotIn(scalar, key.read_bytes())
+            else:
+                self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(stores[0].pin.stat().st_mode & 0o777, 0o600)
+                key.chmod(0o644)
+                with self.assertRaises(PermissionError):
+                    stores[0].signer(create=True)
+                key.chmod(0o600)
+            key.write_bytes(b"invalid")
+            with self.assertRaises(PhoneError) as failed:
+                await Adb(str(self.adb)).connect("one", show_code=self.fail)
+            self.assertEqual(failed.exception.code, "identity_unavailable")
+            self.assertEqual(key.read_bytes(), b"invalid")
+
+    async def test_interactive_pair_flushes_comparison_before_approval_and_enables_running_mcp(self):
+        (self.root / "standalone").touch()
+        self.one.package = "io.github.miaiplus.pc"
+        store = IdentityStore("one", self.one.package)
+        await self.start_server("2025-11-25", "--serial", "one", "--standalone")
+        result, _ = await self.call("phone_start", goal="unpaired")
+        self.assertEqual(result["error"], "pairing_required")
+        self.assertIn("python server.py --pair --standalone", result["message"])
+        short_option = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", ROOT / "server.py", "--adb", self.adb, "--pa", "--serial", "one", "--standalone",
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        await asyncio.wait_for(short_option.communicate(), 45)
+        self.assertEqual(short_option.returncode, 2)
+        self.assertFalse(self.one.nonces)
+        self.one.mode = "await_approval"
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", ROOT / "server.py", "--adb", self.adb, "--pair", "--serial", "one", "--standalone",
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**os.environ, "PYTHONIOENCODING": "ascii"},
+        )
+        try:
+            line = await asyncio.wait_for(process.stdout.readline(), 45)
+            await asyncio.wait_for(self.one.waiting.wait(), 5)
+            self.assertEqual(line.decode().strip(), f"配对码 {self.one.pair_codes[0]}")
+            self.assertIsNone(store.phone_key())
+            self.assertFalse(list(self.root.glob("*.mapping")))
+            self.assertFalse(self.one.calls)
+            self.assertIsNone(process.returncode)
+        finally:
+            self.one.approval.set()
+            output, errors = await asyncio.wait_for(process.communicate(), 15)
+        self.assertEqual(process.returncode, 0, errors.decode(errors="replace"))
+        self.assertIn(display_digest(self.one.pc), output.decode())
+        self.assertIn(display_digest(public_key(self.one.key)), output.decode())
+        self.assertNotIn(self.secret.encode(), output + errors)
+        self.assertIn("配对成功", output.decode())
+        self.assertEqual(self.one.calls, [])
+        self.assertEqual(store.phone_key(), public_key(self.one.key))
+        self.assertIsNone(IdentityStore("two", self.one.package).phone_key())
+        self.one.mode = "ready"
+        result, _ = await self.call("phone_devices")
+        self.assertEqual(result["devices"][0]["bridge"]["version"], 2)
+        self.assertEqual(len(self.one.pair_codes), 1)
+
+    async def test_pin_rotation_needs_explicit_pair_and_authenticated_approval(self):
+        store = IdentityStore("one", self.one.package)
+        original = store.phone_key()
+        self.one.key = ec.generate_private_key(ec.SECP256R1())
+        shown = []
+        async with PhoneUse(adb=self.adb, serial="one") as client:
+            with self.assertRaises(PhoneError) as changed:
+                await client.call("start", goal="new identity")
+            self.assertEqual(changed.exception.code, "phone_key_changed")
+            self.assertIn("python server.py --pair", str(changed.exception))
+            self.assertNotIn("--standalone", str(changed.exception))
+            self.assertFalse(self.one.nonces)
+            for mode in ("pairing_denied", "pairing_busy", "device_locked", "pairing_timeout", "untrusted", PRIVATE_INPUT):
+                self.one.mode = mode
+                with self.assertRaises(PhoneError) as rejected:
+                    await client.adb.connect("one", show_code=lambda code, pc, phone: shown.append(code))
+                expected = "authentication_failed" if mode in ("untrusted", PRIVATE_INPUT) else mode
+                self.assertEqual(rejected.exception.code, expected)
+                self.assertNotIn(PRIVATE_INPUT, str(rejected.exception))
+                self.assertEqual(store.phone_key(), original)
+            self.one.mode = "ready"
+            await client.adb.connect("one", show_code=lambda code, pc, phone: shown.append(code))
+            self.assertEqual(shown, self.one.pair_codes)
+            self.assertEqual(len(set(shown)), len(shown))
+            self.assertEqual(store.phone_key(), public_key(self.one.key))
+            self.assertEqual(self.one.calls, [])
+            # Revocation at the phone cannot trigger an interactive prompt via MCP.
+            self.one.pc = None
+            with self.assertRaises(PhoneError) as revoked:
+                await client.call("start", goal="revoked")
+            self.assertEqual(revoked.exception.code, "pairing_required")
+            self.assertEqual(shown, self.one.pair_codes)
+        self.assertFalse(list(self.root.glob("*.mapping")))
+
+    async def test_pair_timeout_keeps_existing_pin_and_closes_without_commands(self):
+        store = IdentityStore("one", self.one.package)
+        old = store.phone_key()
+        self.one.key = ec.generate_private_key(ec.SECP256R1())
+        self.one.mode = "await_approval"
+        try:
+            with patch("miaiplus_phone_use.wire.PAIR_SECONDS", 0.1):
+                with self.assertRaises(PhoneError) as timeout:
+                    await Adb(str(self.adb)).connect("one", show_code=lambda *_: None)
+            self.assertEqual(timeout.exception.code, "pairing_timeout")
+        finally:
+            self.one.approval.set()
+        await asyncio.wait_for(self.one.closed.wait(), 5)
+        self.assertEqual(store.phone_key(), old)
+        self.assertFalse(self.one.calls)
+        self.assertFalse(list(self.root.glob("*.mapping")))
+
+    async def test_default_display_selected_by_phone_then_bound_until_end_of_session(self):
+        self.one.default_display = "background"
+        await self.start_server("2025-11-25", "--serial", "one")
+        await self.send("tools", "tools/list", {})
+        schemas = {item["name"]: item["inputSchema"] for item in (await self.read())["result"]["tools"]}
+        self.assertNotIn("default", schemas["phone_start"]["properties"]["display"])
+        devices, _ = await self.call("phone_devices")
+        self.assertEqual(devices["devices"][0]["bridge"]["default_display"], "background")
+        first, _ = await self.call("phone_start", goal="phone default", mode="tree")
+        self.assertNotIn("display", self.one.calls[-1])
+        self.assertEqual(first["display"], "background")
+        self.one.mode = "changed_display"
+        failed, _ = await self.call("phone_observe", session=first["session"])
+        self.assertEqual(failed["error"], "session_lost")
+        self.one.mode = "ready"
+        second, _ = await self.call("phone_start", goal="override", display="foreground")
+        self.assertEqual(second["display"], "foreground")
+        await self.call("phone_finish", session=second["session"])
+        self.one.default_display = "other"
+        invalid, _ = await self.call("phone_start", goal="invalid default")
+        self.assertEqual(invalid["error"], "session_lost")
+
+    async def test_wrong_gcm_counter_ends_session_without_action_replay(self):
+        async with PhoneUse(adb=self.adb, serial="one") as client:
+            first, _ = await client.call("start", goal="nonce")
+            self.one.mode = "reused_nonce"
+            with self.assertRaises(PhoneError) as failed:
+                await client.call("action", session=first["session"], observation_id=1, action="home")
+            self.assertEqual(failed.exception.code, "session_lost")
+            with self.assertRaises(PhoneError):
+                await client.call("observe", session=first["session"])
+        self.assertEqual([call["op"] for call in self.one.calls], ["start", "action"])
+
     async def test_missing_sdk_rejected_without_sending_proof_or_phone_command(self):
         self.one.mode = "missing_sdk"
         async with PhoneUse(adb=self.adb, serial="one") as client:
@@ -262,9 +520,17 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(list(self.root.glob("*.mapping")))
 
     async def test_sdk_value_is_validated_and_authenticated_before_any_phone_command(self):
-        for sdk in (None, True, False, -1, 0, 32, 33.0, "33", [], {}, 2**31):
+        signer = IdentityStore("one", self.one.package).signer(create=False)
+        invalid = [{"sdk": sdk} for sdk in (None, True, False, -1, 0, 32, 33.0, "33", [], {}, 2**31)]
+        invalid.extend([{"v": 1}, {"v": 2.0}, {"nonce": "A" * 64}, {"nonce": "a" * 62},
+                        {"key": "ab" * 91}, {"ephemeral": "ab" * 90}, {"extra": True},
+                        {"key": public_key(ec.generate_private_key(ec.SECP384R1())).hex()}])
+        for fields in invalid:
+            channel = Channel()
+            challenge = self.one.challenge(ec.generate_private_key(ec.SECP256R1()))
+            channel.read_handshake = AsyncMock(return_value={**challenge, **fields})
             with self.assertRaises(PhoneError) as failure:
-                await Channel().authenticate(self.one.key, {"v": 1, "sdk": sdk, "nonce": "a" * 64})
+                await channel.authenticate(self.one.package, signer, public_key(self.one.key), None)
             self.assertEqual(failure.exception.code, "bad_challenge")
         self.one.sdk = 33
         self.one.mode = "altered_sdk"
@@ -410,7 +676,7 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
     async def test_sdk_client_outside_project_receives_structured_content_and_native_image(self):
         # The ADB stub also starts this file with -S, so only the MCP client imports the SDK.
         mcp = await asyncio.to_thread(import_module, "mcp")
-        params = mcp.StdioServerParameters(command=sys.executable, cwd=self.root, args=[
+        params = mcp.StdioServerParameters(command=sys.executable, cwd=self.root, env=self.config, args=[
             "-B", str(ROOT / "server.py"), "--adb", str(self.adb), "--serial", "one",
         ])
         async with mcp.stdio_client(params) as streams:
@@ -521,11 +787,13 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(list(output.iterdir())), 2)
         for record in output.glob("*/*.json"):
             content = record.read_text(encoding="utf-8")
-            for private in ("private goal", "插件", "com.example.fixture", session, self.one.key.hex()):
+            for private in ("private goal", "插件", "com.example.fixture", session, self.secret):
                 self.assertNotIn(private, content)
 
     async def test_standalone_stdio_cancel_notice_and_exit_release_only_owned_connections(self):
         (self.root / "standalone").touch()
+        self.one.package = "io.github.miaiplus.pc"
+        IdentityStore("one", self.one.package).pin_phone(public_key(self.one.key))
         await self.start_server("2025-06-18", "--serial", "one", "--standalone")
         wrong, _ = await self.call("phone_start", serial="two", goal="wrong")
         self.assertEqual(wrong["error"], "serial_mismatch")
@@ -595,11 +863,12 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
     async def test_untrusted_or_invalid_replies_close_socket_and_cleanup_forward(self):
         (self.root / "devices").write_text("one\tdevice")
         async with PhoneUse(adb=self.adb) as client:
-            for mode in ("untrusted", "oversize_handshake", "oversize", "wrong_id", "changed_display", "stopped"):
+            for mode in ("untrusted", "oversize_handshake", "oversize", "undersize", "truncated", "tampered", "wrong_id",
+                         "changed_display", "stopped"):
                 with self.subTest(mode=mode):
                     self.one.mode = mode
                     with self.assertRaises(PhoneError) as rejected:
-                        await client.call("start", goal="handshake")
+                        await client.call("start", goal="handshake", display="foreground")
                     if mode == "oversize_handshake":
                         self.assertEqual(rejected.exception.code, "bad_challenge")
                     if mode in ("untrusted", "oversize_handshake"):
@@ -642,29 +911,37 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
         for call in adb.run.await_args_list:
             self.assertEqual(call.args, ("-s", "one", "forward", "--list"))
 
-    async def test_key_lookup_distinguishes_adb_outage_from_disabled_bridge(self):
-        adb = Adb(str(self.adb), standalone=True)
+    async def test_forward_distinguishes_adb_outage_from_disabled_bridge(self):
+        adb = Adb(str(self.adb))
         for code in ("adb_missing", "adb_unavailable", "adb_failed"):
             adb.run = AsyncMock(side_effect=PhoneError(code, "fixture"))
             with self.assertRaises(PhoneError) as failed:
                 await adb.connect("one")
-            if code == "adb_failed":
-                self.assertEqual(failed.exception.code, "bridge_disabled")
-                self.assertIn("首页 → 电脑控屏", str(failed.exception))
-            else:
-                self.assertEqual(failed.exception.code, code)
+            self.assertEqual(failed.exception.code, code)
+        self.one.mode = "restarting"
+        async with PhoneUse(adb=self.adb, serial="one") as client:
+            listing, _ = await client.call("devices")
+            self.assertEqual(listing["devices"][0]["bridge"]["error"], "bridge_disabled")
+            self.assertIn("插件 → 电脑控屏", listing["devices"][0]["bridge"]["message"])
 
     async def test_standalone_package_and_socket_never_fall_back(self):
         (self.root / "standalone").touch()
-        async with PhoneUse(adb=self.adb, serial="one") as standard:
-            listing, _ = await standard.call("devices")
-            self.assertEqual(listing["devices"][0]["bridge"]["error"], "bridge_disabled")
-            self.assertIn("首页 → 运行状态 → 电脑控屏", listing["devices"][0]["bridge"]["message"])
-            self.assertEqual(self.one.calls, [])
+        self.one.package = "io.github.miaiplus.pc"
         async with PhoneUse(adb=self.adb, serial="one", standalone=True) as standalone:
+            listing, _ = await standalone.call("devices")
+            self.assertEqual(listing["devices"][0]["bridge"]["error"], "pairing_required")
+            self.assertFalse(self.one.nonces)
+            IdentityStore("one", self.one.package).pin_phone(public_key(self.one.key))
+            self.one.mode = "restarting"
+            listing, _ = await standalone.call("devices")
+            self.assertEqual(listing["devices"][0]["bridge"]["error"], "bridge_disabled")
+            self.assertIn("插件 → 电脑控屏", listing["devices"][0]["bridge"]["message"])
             listing, _ = await standalone.call("devices")
             self.assertTrue(listing["devices"][0]["bridge"]["enabled"])
             self.assertEqual([call["op"] for call in self.one.calls], ["status"])
+            self.one.pc = None
+            listing, _ = await standalone.call("devices")
+            self.assertIn("python server.py --pair --standalone", listing["devices"][0]["bridge"]["message"])
 
     async def test_artifact_error_does_not_replay_action_or_end_session(self):
         existing_file = self.root / "occupied"
@@ -681,7 +958,4 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "adb":
-        fake_adb(Path(sys.argv[2]), sys.argv[3:])
-    else:
-        unittest.main()
+    unittest.main()
