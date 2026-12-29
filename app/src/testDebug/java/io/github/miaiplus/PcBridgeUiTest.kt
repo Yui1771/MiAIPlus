@@ -2,6 +2,9 @@ package io.github.miaiplus
 
 import android.Manifest
 import android.app.Application
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.Bitmap
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -10,18 +13,22 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowBuild
 import java.io.File
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -130,7 +137,7 @@ class PcBridgeUiTest {
         return reply
     }
 
-    @Test fun pairingRequiresPhoneConfirmationAndRevocationTargetsOneComputerWhileOff() {
+    @Test fun legacyPairingPromptCanStillBeApprovedWithoutChangingDirectConnections() {
         assertFalse(PcBridgeService.status.value.enabled)
         assertFalse(shadowOf(compose.activity.window).getFlag(WindowManager.LayoutParams.FLAG_SECURE))
         for ((fingerprint, code) in listOf(first to "A1B2 C3D4 E5F6", second to "9ABC 1234 5678")) {
@@ -143,15 +150,7 @@ class PcBridgeUiTest {
             assertFalse(shadowOf(compose.activity.window).getFlag(WindowManager.LayoutParams.FLAG_SECURE))
         }
         compose.activityRule.scenario.recreate()
-        compose.onNodeWithText(PcPairing.display(second)).performScrollTo().assertIsDisplayed()
-        compose.onRoot().preview("pc-paired")
-        compose.onNodeWithText(PcPairing.display(first)).performScrollTo().performClick()
-        compose.onNodeWithText("解除配对？").assertIsDisplayed()
-        compose.onNode(isRoot() and hasAnyDescendant(hasText("解除"))).preview("pc-revoke")
-        compose.onNodeWithText("解除").performClick()
-        compose.waitUntil(5000) { PcPairing.paired.value == listOf(second) }
-        compose.onNodeWithText(PcPairing.display(first)).assertDoesNotExist()
-        compose.onNodeWithText(PcPairing.display(second)).assertExists()
+        compose.onNodeWithText("已配对的电脑").assertDoesNotExist()
         assertFalse(PcBridgeService.status.value.enabled)
     }
 
@@ -193,8 +192,7 @@ class PcBridgeUiTest {
 
     @Test fun openingAndCancellingDoesNotAuthorizeControl() {
         compose.onNodeWithText("允许电脑控屏").assertIsDisplayed()
-        val options = if (BuildConfig.APPLICATION_ID.endsWith(".pc")) " --standalone" else ""
-        compose.onNodeWithText("python server.py --pair$options").assertIsDisplayed()
+        compose.onNodeWithText("手机 MCP 服务").assertIsDisplayed()
         compose.onRoot().preview("pc-light")
         compose.onNodeWithText("通知").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("允许电脑控屏").performScrollTo().performClick()
@@ -205,6 +203,87 @@ class PcBridgeUiTest {
         compose.activityRule.scenario.recreate()
         compose.onNodeWithText("允许电脑控屏？").assertDoesNotExist()
         assertFalse(PcBridgeService.status.value.enabled)
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h720dp-night-xxhdpi")
+    fun phoneMcpShowsAndCopiesTheTokenOnlyWhileEnabled() {
+        val app = compose.activity.application
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        compose.onNodeWithText("复制客户端配置").assertDoesNotExist()
+        val service = Robolectric.buildService(PhoneMcpService::class.java, Intent("enable")).create().startCommand(0, 1)
+        try {
+            compose.waitUntil(5000) { PhoneMcpService.status.value.enabled }
+            val status = PhoneMcpService.status.value
+            assertTrue(status.token.length >= 43)
+            compose.onNodeWithText("Authorization: Bearer ${status.token}").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("复制客户端配置").performScrollTo().assertIsDisplayed().performClick()
+            compose.onRoot().preview("pc-mcp-dark")
+            val clip = requireNotNull(app.getSystemService(ClipboardManager::class.java).primaryClip)
+            assertTrue(clip.description.extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE))
+            val server = JSONObject(clip.getItemAt(0).text.toString()).getJSONObject("mcpServers").getJSONObject("miaiplus")
+            assertEquals(status.endpoint, server.getString("url"))
+            assertEquals("Bearer ${status.token}", server.getJSONObject("headers").getString("Authorization"))
+        } finally { service.destroy() }
+        compose.onNodeWithText("复制客户端配置").assertDoesNotExist()
+        assertEquals("", PhoneMcpService.status.value.token)
+    }
+
+    @Test fun phoneMcpKeepsItsTokenUntilTheUserResetsIt() {
+        shadowOf(compose.activity.application).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        fun start() = Robolectric.buildService(PhoneMcpService::class.java, Intent("enable")).create().startCommand(0, 1)
+        val first = start()
+        val token = PhoneMcpService.status.value.token
+        first.destroy()
+        val service = start()
+        try {
+            assertEquals(token, PhoneMcpService.status.value.token)
+            compose.onNodeWithText("重置令牌").performScrollTo().performClick()
+            compose.onNodeWithText("重置").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            val command = shadowOf(compose.activity.application).nextStartedService
+            assertEquals("reset", command.action)
+            assertEquals(token, PhoneMcpService.status.value.token)
+            service.withIntent(command).startCommand(0, 2)
+            val status = PhoneMcpService.status.value
+            assertTrue(status.enabled)
+            assertTrue(status.token.length >= 43 && status.token != token)
+        } finally { service.destroy() }
+    }
+
+    @Test fun phoneMcpStartsAtBootOnlyWhenChosen() {
+        val app = compose.activity.application
+        fun boot(action: String = Intent.ACTION_BOOT_COMPLETED): Intent? {
+            PhoneMcpBootReceiver().onReceive(app, Intent(action))
+            return shadowOf(app).nextStartedService
+        }
+        assertNull(boot())
+        ShadowBuild.setManufacturer("Xiaomi")
+        compose.onNodeWithText("自启动权限").assertDoesNotExist()
+        compose.onNodeWithText("开机自动开启").performScrollTo().performClick()
+        compose.onNodeWithText("自启动权限").performScrollTo().assertIsDisplayed()
+        compose.onRoot().preview("pc-mcp-boot")
+        compose.onNodeWithText("自启动权限").performClick()
+        assertEquals("miui.intent.action.OP_AUTO_START", shadowOf(compose.activity).nextStartedActivity.action)
+        assertNull(boot(Intent.ACTION_POWER_CONNECTED))
+        val command = requireNotNull(boot())
+        assertEquals("enable", command.action)
+        assertEquals(PhoneMcpService::class.java.name, command.component?.className)
+        compose.onNodeWithText("开机自动开启").performScrollTo().performClick()
+        assertNull(boot())
+    }
+
+    @Test fun phoneMcpEntersTheForegroundBeforeReportingAFailedStart() {
+        shadowOf(compose.activity.application).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val service = Robolectric.buildService(PhoneMcpService::class.java, Intent("enable")).create().startCommand(0, 1)
+        val shadow = shadowOf(service.get())
+        assertTrue(shadow.lastForegroundNotificationId != 0)
+        assertTrue(shadow.isForegroundStopped)
+        assertTrue(shadow.isStoppedBySelf)
+        service.destroy()
+        assertFalse(PhoneMcpService.status.value.enabled)
+        compose.onNodeWithText("请允许通知后再开启手机 MCP 服务").performScrollTo().assertIsDisplayed()
+        Robolectric.buildService(PhoneMcpService::class.java, Intent("disable")).create().startCommand(0, 2).destroy()
+        assertNull(PhoneMcpService.status.value.error)
     }
 
     @Test @Config(qualifiers = "zh-rCN-w320dp-h720dp-night-xxhdpi")

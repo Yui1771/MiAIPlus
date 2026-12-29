@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <queries>
         <package android:name="com.termux" />
         <package android:name="com.miui.voiceassist" />
@@ -20,10 +21,19 @@
             </intent-filter>
         </activity>
         <activity android:name=".PcBridgeActivity" android:exported="false" />
+        <activity android:name=".PhoneConfirmActivity" android:exported="false" android:theme="@style/Theme.MiAIPlus.Confirm"
+            android:taskAffinity="" android:excludeFromRecents="true" android:noHistory="true" />
         <service android:name=".PcBridgeService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-authorized ADB phone control with paired computers and on-device stop and confirmation controls" />
         </service>
+        <service android:name=".PhoneMcpService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled local network MCP service for phone control" />
+        </service>
+        <receiver android:name=".PhoneMcpBootReceiver" android:exported="false">
+            <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /></intent-filter>
+        </receiver>
         <receiver android:name=".PcBridgeUpdateReceiver" android:exported="false">
             <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
         </receiver>

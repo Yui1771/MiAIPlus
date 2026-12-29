@@ -251,7 +251,10 @@ class PcBridgeService : Service() {
             if (status.token != null && !status.confirmation.isNullOrBlank()) {
                 notice.setContentTitle("电脑请求确认操作").setContentText(status.confirmation)
                     .setStyle(Notification.BigTextStyle().bigText(status.confirmation))
-                    .addAction(button(ALLOW, "允许本次")).addAction(button(DENY, "拒绝并停止"))
+                val allow = button(ALLOW, "允许本次")
+                val deny = button(DENY, "拒绝并停止")
+                notice.addAction(allow).addAction(deny).setContentIntent(
+                    PhoneConfirmActivity.pending(context, status.token, allow.actionIntent, deny.actionIntent))
             } else {
                 notice.setContentTitle("电脑控屏").setContentText(status.progress.ifEmpty { status.summary }).setOnlyAlertOnce(true)
                 if (status.task.isNotEmpty()) notice.addAction(button(CANCEL, "停止任务"))

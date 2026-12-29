@@ -4,7 +4,7 @@
 
 [本分支 APK](https://github.com/Yui1771/MiAIPlus/releases) · [上游版本](https://github.com/astoHu1/MiAIPlus/releases) · [配置界面](docs/settings-ui.md) · [验证记录](docs/validation.md)
 
-Release 和 Debug 均支持电脑配对。Release 包同时提供小爱模块，使用本 fork 的独立签名，无法直接覆盖上游签名的安装包。Debug 共存包可独立安装。本分支用提交哈希的前 7 位标识发布版本，请下载同一发布页的 APK 和配套源码。
+Release 和 Debug 均支持电脑控屏。Release 包同时提供小爱模块，使用本 fork 的独立签名，无法直接覆盖上游签名的安装包。Debug 共存包可独立安装。本分支用提交哈希的前 7 位标识发布版本，请下载同一发布页的 APK 和配套源码。
 
 需要支持 miclaw 的 HyperOS 3+、支持 API 102 的 LSPosed 和超级小爱。模块启动时根据小爱实际提供的接口尝试加载，已适配 **8.2.65.4714、8.2.66.8912、8.3.30.4420 和 8.3.50.9319**。
 
@@ -71,7 +71,7 @@ MiAIPlus 不修改 Eta，只通过 Eta 的 AgentRuntimeService 接口转发任�
 
 ## 电脑端 Agent 控屏
 
-在「插件 → 电脑控屏」开启访问并与电脑配对，Agent 即可通过 MCP stdio 或 Python 调用手机的 Phone Use。一次调用即可按文字或控件引用操作、等待界面变化并取得新观察。前台控屏无需 Root。安装、授权与接入示例见[电脑控屏](tools/phone-use-mcp/README.md)。
+在「插件 → 电脑控屏」可以开启手机 MCP 服务。服务运行在手机上，通过局域网 Streamable HTTP 提供 Phone Use，页面会显示连接地址和访问令牌，关闭开关会立即停止监听并结束连接。电脑通过 USB 或无线调试的旧版 stdio 方式仍可用，且不需要额外的 MiAIPlus 配对码。一次调用即可按文字或控件引用操作、等待界面变化并取得新观察。前台控屏无需 Root。接入示例见[电脑控屏](tools/phone-use-mcp/README.md)。
 
 ## 构建
 

@@ -15,7 +15,7 @@ internal val isStandalonePcBuild = BuildConfig.APPLICATION_ID.endsWith(".pc")
 @Composable
 internal fun PcBridgeEntry() {
     val context = LocalContext.current
-    ArrowPreference(title = "电脑控屏", summary = "配对电脑与管理访问权限", onClick = {
+    ArrowPreference(title = "电脑控屏", summary = "管理手机 MCP 服务和电脑控屏", onClick = {
         context.startActivity(Intent(context, PcBridgeActivity::class.java))
     })
 }

@@ -6,7 +6,7 @@ PC 上的 Agent 负责规划，手机上的 MiAIPlus 执行动作并返回新一
 
 仅限已获手机授权的受信任电脑。通过 USB 调试或无线调试连接手机，运行 `adb devices` 确认设备状态为 `device`，将下方命令中的 `SERIAL` 换成目标序列号。
 
-Release、Preview 和 Debug 共用 v2 协议。请从同一发布页下载手机 APK 和包含电脑脚本的源码。从旧版协议升级时，请同时更新两端并重新配对。
+Release、Preview 和 Debug 共用 v2 协议。请从同一发布页下载手机 APK 和电脑端脚本。从旧版协议升级时，请同时更新两端。
 
 普通版（`io.github.miaiplus`）同时提供小爱模块。共存版（`io.github.miaiplus.pc`）独立安装，首页顶部有「电脑控屏」入口，不注册第二个 LSPosed 模块。两个包均显示为「MiAIPlus」。以下示例使用共存版，普通版去掉 `-PphoneUseStandalone=true`、`--standalone` 和 `standalone=True`。
 
@@ -17,21 +17,51 @@ Release、Preview 和 Debug 共用 v2 协议。请从同一发布页下载手机
 adb -s SERIAL install -r -t app/build/outputs/apk/preview/app-preview.apk
 ```
 
-## 首次配对
+## 首次连接
 
-1. 在「首页 → 控屏」启用控屏工具，动作协议选 Phone Use，开启该应用的无障碍服务。在「首页 → 插件」启用所需的前台或后台控屏插件。后台虚拟屏需要 [Root 和显示隔离能力](../../docs/background-display.md)。
-2. 进入「插件 → 电脑控屏」，允许通知并开启「允许电脑控屏」。在电脑上用 Python 3.10+ 从项目根目录执行下方命令。连接多台手机时追加 `--serial SERIAL`。
+1. 在「首页 → 控屏」启用控屏工具，动作协议选 Phone Use，开启该应用的无障碍服务。小米手机还需允许「后台弹出界面」，否则 `launch` 打不开大多数应用。在「首页 → 插件」启用所需的前台或后台控屏插件。后台虚拟屏需要 [Root 和显示隔离能力](../../docs/background-display.md)。
+2. 进入「插件 → 电脑控屏」，允许通知并开启「允许电脑控屏」。电脑只要已经通过 USB 或无线调试获得 ADB 授权，就可以直接连接，不需要 MiAIPlus 的第二组配对码。连接多台手机时追加 `--serial SERIAL`。
 
 ```sh
 python -m pip install -r tools/phone-use-mcp/requirements.txt
-python tools/phone-use-mcp/server.py --pair --standalone
+python tools/phone-use-mcp/server.py --standalone
 ```
 
-3. 在手机上核对终端和手机的三组配对码，完全一致时点「一致，允许配对」。请求 90 秒有效，终端显示「配对成功」后即可启动 MCP 或 Python 脚本。
+3. 运行 MCP 服务后即可使用。首次连接时，确认手机系统弹出的 ADB 调试授权。
 
-同一系统用户下的多个 Agent 共用电脑身份。Windows 的私钥由当前用户的 DPAPI 保护，位于 `%LOCALAPPDATA%\MiAIPlus\PhoneUse`。Linux 和 macOS 使用当前用户私有的 `$XDG_CONFIG_HOME/miaiplus/phone-use`，配置根目录默认是 `~/.config`。手机公钥按 ADB 序列号和包名分别保存。序列号改变、重装应用或手机身份变化后请重新核对配对码。
+同一系统用户下的多个 Agent 共用电脑身份。Windows 的私钥由当前用户的 DPAPI 保护，位于 `%LOCALAPPDATA%\MiAIPlus\PhoneUse`。Linux 和 macOS 使用当前用户私有的 `$XDG_CONFIG_HOME/miaiplus/phone-use`，配置根目录默认是 `~/.config`。这些密钥用于连接加密和完整性校验，不再作为额外的手机配对步骤。
 
-控屏开关本次开机内最长有效 8 小时。关闭开关会中止任务并保留配对，下次开启可直接连接。要删除某台电脑的访问权，在「已配对的电脑」按指纹解除配对，这会断开该电脑的所有连接。停止单个任务可使用手机通知，敏感操作也在通知上逐次确认。
+控屏开关本次开机内最长有效 8 小时。关闭开关会中止任务，下次开启后已通过 ADB 授权的电脑可直接连接。要删除某台电脑的访问权，请在 Android 开发者选项中撤销 USB 调试授权，或关闭 MiAIPlus 的「允许电脑控屏」。停止单个任务可使用手机通知。敏感操作在通知上逐次确认，看不到通知按钮时（如 HyperOS）点按通知即可打开确认窗口，60 秒未确认会停止任务。
+
+## 手机 MCP 服务
+
+如果电脑上已经有支持远程 MCP 的客户端，可以改用手机端服务，不需要在电脑上安装 ADB、Python 或 MiAIPlus 脚本。打开手机「插件 → 电脑控屏 → 手机 MCP 服务」，页面会显示局域网 HTTP 地址和访问令牌。手机的设置要求与上方第 1 步相同。点「复制客户端配置」可得到下面的完整配置，也可在客户端中分别填写 URL 和 `Authorization` 请求头：
+
+```json
+{
+  "mcpServers": {
+    "miaiplus": {
+      "type": "http",
+      "url": "http://192.168.1.20:28765/mcp",
+      "headers": {"Authorization": "Bearer <手机显示的令牌>"}
+    }
+  }
+}
+```
+
+Claude Code 用户也可以执行一次下面的命令，之后直接在对话中让它操作手机：
+
+```sh
+claude mcp add --scope user --transport http miaiplus http://192.168.1.20:28765/mcp --header "Authorization: Bearer <手机显示的令牌>"
+```
+
+「开机自动开启」默认关闭。打开后，手机重启完成时会自动开启服务。小米手机还需在系统的「自启动」设置中允许 MiAIPlus。重启后要先解锁手机才能控屏。
+
+服务只在开关打开期间监听，关闭开关会停止端口并取消正在执行的控屏会话。端口和令牌保持不变，客户端只需配置一次。端口 28765 被占用时会临时改用其他端口，以页面显示为准。手机的局域网 IP 变化后需要更新地址，可在路由器中为手机固定 IP。地址只适用于与手机处于同一局域网的客户端。
+
+持有令牌的设备可以读取屏幕和操作手机。HTTP 连接未加密，同一网络中能截获流量的设备可能取得令牌和屏幕内容，请仅在可信网络中使用，其他情况改用 ADB 方式。令牌泄露时在同一页面点「重置令牌」，旧令牌立即失效。服务拒绝带 `Origin` 请求头的网页请求。
+
+控屏会话归属于 `Mcp-Session-Id`，断开 TCP 连接后可继续使用。任务连续 4 分钟没有新的调用会自动停止，客户端也可用 `phone_cancel`、`notifications/cancelled` 或 `DELETE` 主动结束。工具与下方 ADB 方式相同，但没有 `serial` 参数。Android 13 无法在手机端核对安全窗口，`phone_start` 会返回 `unsupported`，请使用 ADB 方式。
 
 ## 配置 MCP 客户端
 
@@ -111,7 +141,7 @@ Android 13 由电脑在发送动作前、交付或保存观察前通过 ADB 核�
 
 ## Python 直接调用
 
-在此目录运行，或将 `tools/phone-use-mcp` 加入 `PYTHONPATH`。配对后，直接调用设备层只需安装 `cryptography`。`call` 接受与 MCP 工具同名或省略 `phone_` 前缀的操作，返回 `(dict, JPEG 字节或 None)`；失败抛出带 `code` 的 `PhoneError`。离开上下文时关闭本客户端连接，释放未完成任务。
+在此目录运行，或将 `tools/phone-use-mcp` 加入 `PYTHONPATH`。连接后，直接调用设备层只需安装 `cryptography`。`call` 接受与 MCP 工具同名或省略 `phone_` 前缀的操作，返回 `(dict, JPEG 字节或 None)`；失败抛出带 `code` 的 `PhoneError`。离开上下文时关闭本客户端连接，释放未完成任务。
 
 ```python
 import asyncio

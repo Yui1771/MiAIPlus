@@ -149,8 +149,8 @@ class FakePhone:
             if self.mode == "await_approval":
                 await self.approval.wait()
         elif pc != self.pc:
-            writer.write(b'{"error":"pairing_required"}\n')
-            return
+            # ADB authorization is the trust decision for direct connections.
+            self.pc = pc
         if self.mode in ("pairing_denied", "pairing_busy", "pairing_timeout", "device_locked", PRIVATE_INPUT):
             writer.write(json.dumps({"error": self.mode}).encode() + b"\n")
             return
@@ -385,77 +385,24 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
         store = IdentityStore("one", self.one.package)
         await self.start_server("2025-11-25", "--serial", "one", "--standalone")
         result, _ = await self.call("phone_start", goal="unpaired")
-        self.assertEqual(result["error"], "pairing_required")
-        self.assertIn("python server.py --pair --standalone", result["message"])
-        short_option = await asyncio.create_subprocess_exec(
-            sys.executable, "-B", ROOT / "server.py", "--adb", self.adb, "--pa", "--serial", "one", "--standalone",
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        await asyncio.wait_for(short_option.communicate(), 45)
-        self.assertEqual(short_option.returncode, 2)
-        self.assertFalse(self.one.nonces)
-        self.one.mode = "await_approval"
-        process = await asyncio.create_subprocess_exec(
-            sys.executable, "-B", ROOT / "server.py", "--adb", self.adb, "--pair", "--serial", "one", "--standalone",
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**os.environ, "PYTHONIOENCODING": "ascii"},
-        )
-        try:
-            line = await asyncio.wait_for(process.stdout.readline(), 45)
-            await asyncio.wait_for(self.one.waiting.wait(), 5)
-            self.assertEqual(line.decode().strip(), f"配对码 {self.one.pair_codes[0]}")
-            self.assertIsNone(store.phone_key())
-            self.assertFalse(list(self.root.glob("*.mapping")))
-            self.assertFalse(self.one.calls)
-            self.assertIsNone(process.returncode)
-        finally:
-            self.one.approval.set()
-            output, errors = await asyncio.wait_for(process.communicate(), 15)
-        self.assertEqual(process.returncode, 0, errors.decode(errors="replace"))
-        self.assertIn(display_digest(self.one.pc), output.decode())
-        self.assertIn(display_digest(public_key(self.one.key)), output.decode())
-        self.assertNotIn(self.secret.encode(), output + errors)
-        self.assertIn("配对成功", output.decode())
-        self.assertEqual(self.one.calls, [])
-        self.assertEqual(store.phone_key(), public_key(self.one.key))
-        self.assertIsNone(IdentityStore("two", self.one.package).phone_key())
-        self.one.mode = "ready"
+        self.assertEqual(result["status"], "initial")
+        self.assertIsNone(store.phone_key())
+        await self.call("phone_finish", session=result["session"])
+        self.assertEqual(self.one.calls[-1]["op"], "finish")
+        self.assertFalse(self.one.pair_codes)
+        self.assertIsNotNone(self.one.pc)
         result, _ = await self.call("phone_devices")
         self.assertEqual(result["devices"][0]["bridge"]["version"], 2)
-        self.assertEqual(len(self.one.pair_codes), 1)
+        self.assertEqual(len(self.one.pair_codes), 0)
 
     async def test_pin_rotation_needs_explicit_pair_and_authenticated_approval(self):
         store = IdentityStore("one", self.one.package)
-        original = store.phone_key()
         self.one.key = ec.generate_private_key(ec.SECP256R1())
-        shown = []
         async with PhoneUse(adb=self.adb, serial="one") as client:
-            with self.assertRaises(PhoneError) as changed:
-                await client.call("start", goal="new identity")
-            self.assertEqual(changed.exception.code, "phone_key_changed")
-            self.assertIn("python server.py --pair", str(changed.exception))
-            self.assertNotIn("--standalone", str(changed.exception))
-            self.assertFalse(self.one.nonces)
-            for mode in ("pairing_denied", "pairing_busy", "device_locked", "pairing_timeout", "untrusted", PRIVATE_INPUT):
-                self.one.mode = mode
-                with self.assertRaises(PhoneError) as rejected:
-                    await client.adb.connect("one", show_code=lambda code, pc, phone: shown.append(code))
-                expected = "authentication_failed" if mode in ("untrusted", PRIVATE_INPUT) else mode
-                self.assertEqual(rejected.exception.code, expected)
-                self.assertNotIn(PRIVATE_INPUT, str(rejected.exception))
-                self.assertEqual(store.phone_key(), original)
-            self.one.mode = "ready"
-            await client.adb.connect("one", show_code=lambda code, pc, phone: shown.append(code))
-            self.assertEqual(shown, self.one.pair_codes)
-            self.assertEqual(len(set(shown)), len(shown))
-            self.assertEqual(store.phone_key(), public_key(self.one.key))
-            self.assertEqual(self.one.calls, [])
-            # Revocation at the phone cannot trigger an interactive prompt via MCP.
-            self.one.pc = None
-            with self.assertRaises(PhoneError) as revoked:
-                await client.call("start", goal="revoked")
-            self.assertEqual(revoked.exception.code, "pairing_required")
-            self.assertEqual(shown, self.one.pair_codes)
+            result, _ = await client.call("start", goal="new identity")
+            self.assertEqual(result["status"], "initial")
+            await client.call("finish", session=result["session"])
+            self.assertEqual(self.one.calls[-1]["op"], "finish")
         self.assertFalse(list(self.root.glob("*.mapping")))
 
     async def test_pair_timeout_keeps_existing_pin_and_closes_without_commands(self):
@@ -929,19 +876,18 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
         self.one.package = "io.github.miaiplus.pc"
         async with PhoneUse(adb=self.adb, serial="one", standalone=True) as standalone:
             listing, _ = await standalone.call("devices")
-            self.assertEqual(listing["devices"][0]["bridge"]["error"], "pairing_required")
-            self.assertFalse(self.one.nonces)
-            IdentityStore("one", self.one.package).pin_phone(public_key(self.one.key))
+            self.assertTrue(listing["devices"][0]["bridge"]["enabled"])
+            self.assertEqual(self.one.calls[-1]["op"], "status")
             self.one.mode = "restarting"
             listing, _ = await standalone.call("devices")
             self.assertEqual(listing["devices"][0]["bridge"]["error"], "bridge_disabled")
             self.assertIn("插件 → 电脑控屏", listing["devices"][0]["bridge"]["message"])
             listing, _ = await standalone.call("devices")
             self.assertTrue(listing["devices"][0]["bridge"]["enabled"])
-            self.assertEqual([call["op"] for call in self.one.calls], ["status"])
+            self.assertEqual(self.one.calls[-1]["op"], "status")
             self.one.pc = None
             listing, _ = await standalone.call("devices")
-            self.assertIn("python server.py --pair --standalone", listing["devices"][0]["bridge"]["message"])
+            self.assertTrue(listing["devices"][0]["bridge"]["enabled"])
 
     async def test_artifact_error_does_not_replay_action_or_end_session(self):
         existing_file = self.root / "occupied"

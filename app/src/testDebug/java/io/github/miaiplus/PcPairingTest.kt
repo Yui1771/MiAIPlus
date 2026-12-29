@@ -59,8 +59,9 @@ class PcPairingTest {
         return result.get(3, TimeUnit.SECONDS)
     }
 
-    @Test fun onlyTheCurrentVisiblePromptCanEstablishPersistentTrust() {
-        assertEquals("pairing_required", connect(first))
+    @Test fun adbAuthorizedConnectionsDoNotNeedAppPairing() {
+        assertEquals("", connect(first))
+        assertEquals("", connect(second))
         assertNull(PcPairing.pending.value)
         assertEquals("pairing_denied", request { prompt ->
             assertFalse(PcPairing.respond(context, prompt.copy(), true))
@@ -68,13 +69,13 @@ class PcPairingTest {
             assertTrue(PcPairing.respond(context, prompt, false))
             assertFalse(PcPairing.respond(context, prompt, true))
         })
-        assertEquals("pairing_required", connect(first))
+        assertEquals("", connect(first))
         assertEquals("", request { assertTrue(PcPairing.respond(context, it, true)) })
         PcBridgeGrant(context).revoke()
         PcPairing.load(context)
         assertEquals(listOf(first), PcPairing.paired.value)
         assertEquals("", connect(first))
-        assertEquals("pairing_required", connect(second))
+        assertEquals("", connect(second))
     }
 
     @Test fun disconnectLockAndDeadlineRetireThePromptWithoutTrustingTheKey() {
@@ -90,7 +91,7 @@ class PcPairingTest {
         assertTrue(PcPairing.paired.value.isEmpty())
     }
 
-    @Test fun revocationDisconnectsOnlyLiveClientsOfTheSelectedComputer() {
+    @Test fun directConnectionsAreNotBlockedByLegacyPairingRevocation() {
         for (id in listOf(first, second)) {
             assertEquals("", request(id) { assertTrue(PcPairing.respond(context, it, true)) })
         }
@@ -104,7 +105,7 @@ class PcPairingTest {
         assertTrue(PcPairing.revoke(context, first))
         assertEquals(listOf("one", "two"), closed)
         PcPairing.load(context)
-        assertEquals("pairing_required", connect(first))
+        assertEquals("", connect(first))
         assertEquals("", connect(second))
     }
 }

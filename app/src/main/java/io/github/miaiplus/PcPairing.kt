@@ -72,7 +72,8 @@ internal object PcPairing {
         synchronized(this) {
             if (!connected.asBoolean) return "pairing_denied"
             if (!pair) {
-                if (fingerprint !in fingerprints.value) return "pairing_required"
+                // ADB RSA authorization is the computer trust decision. The
+                // app-level fingerprint remains for diagnostics and legacy pairing.
                 clients[disconnect] = fingerprint
                 return ""
             }

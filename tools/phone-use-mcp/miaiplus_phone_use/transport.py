@@ -110,11 +110,14 @@ class Adb:
         pairing = show_code is not None
         try:
             store = IdentityStore(serial, self.package)
+            # ADB authorization is the trust boundary. Keep a per-user signing
+            # identity for the encrypted handshake, but do not require a second
+            # app-level pairing record before connecting.
             pin = None if pairing else store.phone_key()
-            signer = store.signer(create=pairing)
+            signer = store.signer(create=True)
         except (OSError, ValueError, TypeError, UnsupportedAlgorithm):
             raise PhoneError("identity_unavailable", "请检查当前用户的电脑控屏密钥文件及其访问权限。") from None
-        if signer is None or (not pairing and pin is None):
+        if signer is None:
             raise pairing_required(self.package)
         channel = Channel()
         # Shield only the short setup/cleanup transaction. The ADB listener is

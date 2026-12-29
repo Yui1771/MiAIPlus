@@ -10,4 +10,8 @@
         <item name="android:windowSoftInputMode">adjustResize</item>
         <item name="android:colorAccent">#3482FF</item>
     </style>
+    <style name="Theme.MiAIPlus.Confirm">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
 </resources>

@@ -2,10 +2,15 @@ package io.github.miaiplus
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.format.DateUtils
@@ -141,6 +146,12 @@ private fun toolSummary(context: Context): String = try {
     }
 } catch (_: RuntimeException) { "无法读取插件配置" }
 
+private fun copyClientConfig(context: Context, status: PhoneMcpStatus) {
+    val clip = ClipData.newPlainText("MiAIPlus MCP", status.clientConfig())
+    clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+    context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+}
+
 @Composable
 private fun BridgeScreen(title: String, back: () -> Unit, content: @Composable () -> Unit) {
     val scrollBehavior = MiuixScrollBehavior()
@@ -165,11 +176,11 @@ private fun BridgeScreen(title: String, back: () -> Unit, content: @Composable (
 private fun BridgeSettings(context: PcBridgeActivity, error: String?, report: (String?) -> Unit) {
     val lifecycle = context.lifecycle
     val status by PcBridgeService.status.collectAsStateWithLifecycle()
-    val paired by PcPairing.paired.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
-    var remove by remember { mutableStateOf<String?>(null) }
+    val mcp by PhoneMcpService.status.collectAsStateWithLifecycle()
     var background by remember { mutableStateOf(PcSession.defaultDisplay(context) == "background") }
     var confirm by remember { mutableStateOf(false) }
+    var resetToken by remember { mutableStateOf(false) }
+    var startAtBoot by remember { mutableStateOf(PhoneMcpAccess(context).startAtBoot) }
     var notifications by remember { mutableStateOf(false) }
     var accessible by remember { mutableStateOf(false) }
     var tools by remember { mutableStateOf("正在读取…") }
@@ -193,7 +204,10 @@ private fun BridgeSettings(context: PcBridgeActivity, error: String?, report: (S
         try { context.startActivity(intent) }
         catch (_: RuntimeException) { report("无法打开系统设置") }
     }
-    (error ?: status.error)?.let { ErrorGroup(it) }
+    val requestMcpNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) PhoneMcpService.start(context) else report("请在通知设置中允许手机 MCP 服务")
+    }
+    (error ?: status.error ?: mcp.error)?.let { ErrorGroup(it) }
     Group {
         SwitchPreference(title = "允许电脑控屏", checked = status.enabled,
             summary = if (status.enabled) status.summary else "USB 或无线调试",
@@ -213,6 +227,25 @@ private fun BridgeSettings(context: PcBridgeActivity, error: String?, report: (S
                     background = it == 1
                 })
         }
+        SwitchPreference(title = "手机 MCP 服务", checked = mcp.enabled,
+            summary = if (mcp.enabled) "局域网服务已开启" else "在手机上运行 MCP，无需电脑端脚本",
+            onCheckedChange = { enabled ->
+                report(null)
+                if (enabled) {
+                    if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+                        PhoneMcpService.start(context)
+                    else requestMcpNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else PhoneMcpService.stop(context)
+            })
+        SwitchPreference(title = "开机自动开启", checked = startAtBoot,
+            summary = "重启手机后自动开启手机 MCP 服务",
+            onCheckedChange = {
+                PhoneMcpAccess(context).startAtBoot = it
+                startAtBoot = it
+            })
+        if (startAtBoot && Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true))
+            ArrowPreference(title = "自启动权限", summary = "需在系统设置中允许 MiAIPlus",
+                onClick = { openSettings(Intent("miui.intent.action.OP_AUTO_START")) })
     }
     if (status.enabled) {
         val expiry = remember(status.until) {
@@ -222,21 +255,24 @@ private fun BridgeSettings(context: PcBridgeActivity, error: String?, report: (S
         }
         Hint("授权至 $expiry，关闭即停止访问")
     }
-    Section("配对电脑") {
+    Section("电脑连接") {
+        Hint("电脑通过 USB 或无线调试连接，并在 adb devices 中显示为 device。开启后即可直接使用，无需额外配对码。")
+    }
+    if (mcp.enabled) Section("手机 MCP 连接") {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("开启后，在电脑的 tools/phone-use-mcp 目录运行", style = MiuixTheme.textStyles.body2)
+            Text("在 MCP 客户端中添加下面的 Streamable HTTP 地址和请求头。电脑和手机需处于同一局域网。", style = MiuixTheme.textStyles.body2)
             SelectionContainer {
-                val command = if (isStandalonePcBuild) "python server.py --pair --standalone" else "python server.py --pair"
-                Text(command, fontFamily = FontFamily.Monospace, style = MiuixTheme.textStyles.footnote1)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(mcp.endpoint, fontFamily = FontFamily.Monospace, style = MiuixTheme.textStyles.footnote1)
+                    Text("Authorization: Bearer ${mcp.token}", fontFamily = FontFamily.Monospace,
+                        style = MiuixTheme.textStyles.footnote1)
+                }
             }
         }
+        ActionRow(title = "复制客户端配置", onClick = { copyClientConfig(context, mcp) })
+        ActionRow(title = "重置令牌", destructive = true, onClick = { resetToken = true })
     }
-    if (paired.isNotEmpty()) Section("已配对的电脑") {
-        paired.forEach { fingerprint ->
-            ArrowPreference(title = PcPairing.display(fingerprint), summary = "解除配对",
-                onClick = { remove = fingerprint })
-        }
-    }
+    if (mcp.enabled) Hint("持有令牌的设备可以读取屏幕和操作手机。连接未加密，请仅在可信网络中使用。令牌泄露时请重置。")
     Section("使用条件") {
         BasicComponent(title = "控屏工具", summary = tools)
         ArrowPreference(title = "无障碍服务", summary = if (accessible) "已连接" else "未连接，前往开启",
@@ -245,22 +281,18 @@ private fun BridgeSettings(context: PcBridgeActivity, error: String?, report: (S
             onClick = { openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)) })
     }
+    ConfirmDialog(show = resetToken && mcp.enabled, title = "重置令牌？",
+        summary = "已连接的客户端会断开，正在执行的任务会停止。之后需要在客户端中填写新令牌。",
+        confirm = "重置", onDismiss = { resetToken = false }, onConfirm = {
+            resetToken = false
+            PhoneMcpService.resetToken(context)
+        })
     ConfirmDialog(show = confirm, title = "允许电脑控屏？",
-        summary = "已配对的电脑可读取屏幕和操作手机。本次开机内最多授权 8 小时，更新后可恢复。关闭会停止访问并保留配对。",
+        summary = "已通过 ADB 授权的电脑可读取屏幕和操作手机。本次开机内最多授权 8 小时，关闭会停止访问。",
         confirm = "允许", onDismiss = { confirm = false }, onConfirm = {
             confirm = false
             if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
                 enable()
             else requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        })
-    val fingerprint = remove
-    ConfirmDialog(show = fingerprint != null, title = "解除配对？",
-        summary = fingerprint?.let { "将断开电脑 ${PcPairing.display(it)} 的连接。下次使用需重新配对。" },
-        confirm = "解除", onDismiss = { remove = null }, onConfirm = {
-            remove = null
-            if (fingerprint != null) scope.launch {
-                val ok = withContext(Dispatchers.IO) { PcPairing.revoke(context.applicationContext, fingerprint) }
-                report(if (ok) null else "解除配对失败，请重试")
-            }
         })
 }
