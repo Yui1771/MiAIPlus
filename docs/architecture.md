@@ -81,7 +81,7 @@ MCP stdio 和 Python 共用一个设备客户端，按设备序列号建立 ADB 
 
 电脑的访问权由 ADB 授权决定，手机不再要求已配对的指纹，电脑也接受变化后的手机公钥。`server.py --pair` 的核对流程仅为兼容保留，不影响能否连接。手机使用 AndroidKeyStore 的 P-256 身份密钥。双方用 ECDSA 签署包含包名、系统 API 级别、操作、双方身份、随机数和临时公钥的握手记录，以临时 ECDH 和 HKDF-SHA256 派生两个方向的密钥。后续 JSON 帧由 AES-256-GCM 保护，每个方向独立递增计数。Release、Preview 和 Debug 使用同一协议。
 
-`PcSession` 通过进程内入口使用 `BridgeProvider` 的任务调度和 `NativeSession` 的动作校验。每个会话绑定连接、工具与执行屏幕，电脑只接收结构化观察和可选 JPEG。`wait_for` 在手机上轮询观察，每帧重新分配目标引用。敏感操作使用手机通知逐次确认，断线、撤销或任务超时取消在途工作。后台应用冲突直接停止。协议参数和接入步骤见[电脑控屏](../tools/phone-use-mcp/README.md)。
+`PcSession` 通过进程内入口使用 `BridgeProvider` 的任务调度和 `NativeSession` 的动作校验。每个会话绑定连接、工具与执行屏幕，电脑只接收结构化观察和可选 JPEG。`wait_for` 在手机上轮询观察，每帧重新分配目标引用。页面滑入时，无障碍坐标会短暂停在屏幕外，此时最多重读 1 秒，直到控件进入屏幕。敏感操作使用手机通知逐次确认，断线、撤销或任务超时取消在途工作。后台应用冲突直接停止。协议参数和接入步骤见[电脑控屏](../tools/phone-use-mcp/README.md)。
 
 `PhoneMcpService` 开启时，`PhoneMcpHttpServer` 在局域网提供 Streamable HTTP，复用 `PcSession`。端口固定为 28765，被占用时临时换用其他端口。256 位令牌存于应用私有偏好，重置前保持不变，使客户端只需配置一次。所有请求都须携带令牌，带 `Origin` 的请求一律拒绝。任务归属于 `Mcp-Session-Id` 而非 TCP 连接，一个 MCP 会话同时只执行一个调用，执行期间仅接受取消和状态查询。会话表满时淘汰最久未用的空闲会话，遗留任务由 `NativeSession` 的单步期限回收。用户打开「开机自动开启」后，`PhoneMcpBootReceiver` 在 `BOOT_COMPLETED` 时启动服务。`PhoneMcpTools` 的参数定义须与 `PcRequest` 的校验保持一致。
 

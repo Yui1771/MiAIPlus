@@ -23,6 +23,7 @@ import static org.junit.Assert.*;
 @Config(sdk = 33, application = Application.class, shadows = NativeSessionReplanTest.RunShadow.class)
 public class PhoneObservationWaitTest {
     private static final String READY = "TextView [0,10][100,20] window=1 enabled=true text=已加载\n";
+    private static final String SLIDING = "Button [100,30][200,70] window=1 enabled=true clickable text=退出\n";
     private static final String BUTTON = "Button [0,30][100,70] window=1 enabled=true clickable text=退出\n";
 
     @Test public void packageAndStaticHeadingMustMatchTogetherWithoutIssuingAnotherAction() throws Exception {
@@ -85,6 +86,55 @@ public class PhoneObservationWaitTest {
         assertThrows(CancellationException.class, () -> PhoneObservation.await(false, wait, run, () -> {
             throw new ScreenService.WindowUnavailable("窗口切换中");
         }));
+    }
+
+    @Test public void aPageStillSlidingInIsReadAgainUntilItsNodesReachTheScreen() throws Exception {
+        RunState run = new RunState("observation", 1);
+        for (JSONObject wait : new JSONObject[]{null, new JSONObject("{package:'app'}")}) {
+            var frames = List.of(frame("app", SLIDING), frame("app", "View [2,0][102,100] window=1 enabled=true\n" + SLIDING),
+                frame("app", BUTTON)).iterator();
+            PhoneObservation result = PhoneObservation.await(false, wait, run, frames::next);
+            assertFalse(frames.hasNext());
+            assertEquals(1, result.result("tree").getJSONArray("nodes").length());
+        }
+        AtomicInteger reads = new AtomicInteger();
+        assertEquals(BUTTON, PhoneObservation.await(false, null, run, () -> switch (reads.incrementAndGet()) {
+            case 1 -> frame("app", SLIDING);
+            case 2 -> throw new ScreenService.WindowUnavailable("窗口切换中");
+            default -> frame("app", BUTTON);
+        }).frame().tree());
+    }
+
+    @Test public void settlingIsBoundedAndSkipsPagesThatAreNotMoving() throws Exception {
+        RunState run = new RunState("observation", 1);
+        AtomicInteger reads = new AtomicInteger();
+        long start = SystemClock.elapsedRealtime();
+        PhoneObservation stuck = PhoneObservation.await(false, null, run, () -> {
+            reads.incrementAndGet();
+            return frame("app", SLIDING);
+        });
+        assertEquals(1000, SystemClock.elapsedRealtime() - start);
+        assertEquals(0, stuck.result("tree").getJSONArray("nodes").length());
+        // An empty tree (games, video), a collapsed node and an explicit zero timeout never add a read.
+        for (String tree : new String[]{"", "View [100,0][100,0] window=1 enabled=true\n" + BUTTON}) {
+            reads.set(0);
+            PhoneObservation.await(false, null, run, () -> { reads.incrementAndGet(); return frame("app", tree); });
+            assertEquals(1, reads.get());
+        }
+        reads.set(0);
+        PhoneObservation.await(false, new JSONObject("{package:'app',timeout_ms:0}"), run,
+            () -> { reads.incrementAndGet(); return frame("app", SLIDING); });
+        assertEquals(1, reads.get());
+        // A usable page that keeps an off-screen node costs one extra read, not the whole limit.
+        reads.set(0);
+        PhoneObservation.await(false, null, run, () -> { reads.incrementAndGet(); return frame("app", BUTTON + SLIDING); });
+        assertEquals(2, reads.get());
+        // Losing the window while settling returns the frame already read instead of stopping the task.
+        reads.set(0);
+        assertEquals(SLIDING, PhoneObservation.await(false, null, run, () -> {
+            if (reads.incrementAndGet() == 1) return frame("app", SLIDING);
+            throw new ScreenService.WindowUnavailable("窗口切换中");
+        }).frame().tree());
     }
 
     @Test public void timeoutReturnsTheLatestFrameAndAutoShowsItsImage() throws Exception {

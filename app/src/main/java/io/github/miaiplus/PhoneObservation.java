@@ -17,10 +17,13 @@ final class PhoneObservation {
     private static final Pattern METADATA = Pattern.compile(
         "(?: window=-?\\d+)?(?: id=(\\S+))? enabled=(true|false)( clickable)?( editable)?( focused)?(?: target=(\\S+))?");
 
+    private static final long SETTLE_MS = 1000;
+
     private final ScreenService.Frame frame;
     private final NodeTargets targets;
     private final JSONArray nodes = new JSONArray();
     private boolean hasTargets;
+    private boolean offscreen;
     private Boolean waitMatched;
 
     static final class SelectionException extends Exception {
@@ -127,13 +130,19 @@ final class PhoneObservation {
         if (waitFor != null) validateFields(waitFor, true);
         int timeout = waitFor == null ? 0 : waitFor.optInt("timeout_ms", 3000);
         long deadline = SystemClock.elapsedRealtime() + timeout;
+        long settleBy = -1;
         ScreenService.Frame previous = null;
+        PhoneObservation moving = null;
         while (true) {
             run.check();
             ScreenService.Frame next;
             try {
                 next = reader.read();
             } catch (ScreenService.WindowUnavailable missing) {
+                if (!background && moving != null) {
+                    if (pauseForNextFrame(run, settleBy)) continue;
+                    return moving;
+                }
                 // The action already ran. Retry only the foreground read, including the first one.
                 if (background || waitFor == null || !pauseForNextFrame(run, deadline)) throw missing;
                 continue;
@@ -143,9 +152,22 @@ final class PhoneObservation {
                     || !Objects.equals(next.generation(), previous.generation())))
                 throw new IllegalStateException("等待期间执行屏幕已更换");
             PhoneObservation current = capture(next);
-            if (waitFor == null) return current;
-            current.waitMatched = (timeout == 0 || SystemClock.elapsedRealtime() <= deadline) && current.matchesWait(waitFor);
-            if (current.waitMatched || !pauseForNextFrame(run, deadline)) return current;
+            if (waitFor != null) current.waitMatched =
+                (timeout == 0 || SystemClock.elapsedRealtime() <= deadline) && current.matchesWait(waitFor);
+            if (Boolean.FALSE.equals(current.waitMatched)) {
+                moving = null;
+                if (!pauseForNextFrame(run, deadline)) return current;
+            } else {
+                // A page sliding in reports its old off-screen bounds for a moment, which leaves few or no nodes.
+                boolean unchanged = moving != null && current.hasTargets && next.tree().equals(moving.frame.tree());
+                if (!current.offscreen || unchanged || waitFor != null && timeout == 0) return current;
+                if (settleBy < 0) {
+                    settleBy = SystemClock.elapsedRealtime() + SETTLE_MS;
+                    if (waitFor != null) settleBy = Math.min(settleBy, deadline);
+                }
+                if (!pauseForNextFrame(run, settleBy)) return current;
+                moving = current;
+            }
             previous = next;
         }
     }
@@ -211,6 +233,8 @@ final class PhoneObservation {
             right = Integer.parseInt(row.group(4));
             bottom = Integer.parseInt(row.group(5));
         } catch (NumberFormatException malformed) { return null; }
+        if (right > left && bottom > top
+            && (left >= frame.width() || right <= 0 || top >= frame.height() || bottom <= 0)) offscreen = true;
         if (Math.min(right, frame.width()) <= Math.max(0, left)
             || Math.min(bottom, frame.height()) <= Math.max(0, top)) return null;
         JSONObject node = new JSONObject().put("class", decode(row.group(1)))
